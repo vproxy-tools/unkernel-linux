@@ -1041,10 +1041,12 @@ config VMALLOC_FLAT
 	bool
 
 #
-# UP and nommu archs use km based percpu allocator
+# UP and nommu archs use km based percpu allocator, and so do SMP archs
+# whose vmalloc returns directly mapped memory (VMALLOC_FLAT), which cannot
+# vmap() the scattered pages percpu-vm needs
 #
 config NEED_PER_CPU_KM
-	depends on !SMP || !MMU
+	depends on !SMP || !MMU || VMALLOC_FLAT
 	bool
 	default y
 
