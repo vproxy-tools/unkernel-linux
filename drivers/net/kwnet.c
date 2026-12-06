@@ -12,9 +12,10 @@
  * NAPI, runs there; another CPU's frames wait in a queue that a work item
  * on CPU 0 sends.
  *
- * The host terminates the link itself (a user-mode TCP/IP stack), so it does
- * not need checksums: the device claims checksum offload and TSO, and marks
- * received frames CHECKSUM_UNNECESSARY.
+ * By default (when wasm_driver_net_init() returns 0), the device claims
+ * checksum offload, SG and TSO, marks received frames CHECKSUM_UNNECESSARY,
+ * and uses an MTU of 1500. A host can instead pack an initial MTU and
+ * offload capability bits into wasm_driver_net_init()'s return value.
  */
 
 #include <linux/etherdevice.h>
@@ -28,7 +29,12 @@
 #include <asm/wasm.h>
 
 /* Host imports, module "unkernel" (js/core/kernel.ts). */
-/* Returns < 0 when the host has no network; fills the MAC address. */
+/*
+ * Returns < 0 when the host has no network; fills the MAC address.
+ * 0 keeps legacy defaults (MTU 1500, SG | HW_CSUM | TSO | RXCSUM).
+ * Otherwise: bits 0..15 = initial MTU (0 = 1500), bit 30 = KWNET_INIT_CAPS
+ * (bits 16..29 give explicit offload features when set).
+ */
 long wasm_driver_net_init(u8 *mac)
 	__unkernel_import(wasm_driver_net_init);
 /* Hand one frame to the host (copied before returning). */
@@ -41,11 +47,18 @@ long wasm_driver_net_rx_len(void)
 long wasm_driver_net_recv(void *buf, size_t max)
 	__unkernel_import(wasm_driver_net_recv);
 
-#define KWNET_MAX_FRAME	(ETH_HLEN + 65535)
+#define KWNET_MAX_FRAME		(ETH_HLEN + 65535)
 
-static unsigned int mtu = ETH_DATA_LEN;
+#define KWNET_INIT_MTU_MASK	0xffffL
+#define KWNET_INIT_F_SG		(1L << 16)
+#define KWNET_INIT_F_HW_CSUM	(1L << 17)
+#define KWNET_INIT_F_TSO	(1L << 18)
+#define KWNET_INIT_F_RXCSUM	(1L << 19)
+#define KWNET_INIT_CAPS		(1L << 30)
+
+static unsigned int mtu;
 module_param(mtu, uint, 0444);
-MODULE_PARM_DESC(mtu, "initial MTU (default 1500)");
+MODULE_PARM_DESC(mtu, "initial MTU (0 = host default, else 1500)");
 
 struct kwnet {
 	struct net_device *dev;
@@ -77,7 +90,8 @@ static int kwnet_poll(struct napi_struct *napi, int budget)
 		}
 		wasm_driver_net_recv(skb_put(skb, len), len);
 		skb->protocol = eth_type_trans(skb, dev);
-		skb->ip_summed = CHECKSUM_UNNECESSARY;
+		if (dev->features & NETIF_F_RXCSUM)
+			skb->ip_summed = CHECKSUM_UNNECESSARY;
 		dev->stats.rx_packets++;
 		dev->stats.rx_bytes += len;
 		napi_gro_receive(napi, skb);
@@ -179,12 +193,21 @@ static int kwnet_stop(struct net_device *dev)
 	return 0;
 }
 
+static netdev_features_t kwnet_fix_features(struct net_device *dev,
+					    netdev_features_t features)
+{
+	if (!(dev->hw_features & NETIF_F_TSO))
+		features &= ~(NETIF_F_GSO | NETIF_F_GSO_SOFTWARE);
+	return features;
+}
+
 static const struct net_device_ops kwnet_ops = {
 	.ndo_open		= kwnet_open,
 	.ndo_stop		= kwnet_stop,
 	.ndo_start_xmit		= kwnet_xmit,
 	.ndo_set_mac_address	= eth_mac_addr,
 	.ndo_validate_addr	= eth_validate_addr,
+	.ndo_fix_features	= kwnet_fix_features,
 };
 
 static int __init kwnet_init(void)
@@ -192,9 +215,13 @@ static int __init kwnet_init(void)
 	struct net_device *dev;
 	struct kwnet *priv;
 	u8 mac[ETH_ALEN];
+	long init;
+	unsigned int init_mtu;
+	netdev_features_t hw_features, features;
 	int err;
 
-	if (wasm_driver_net_init(mac) < 0) {
+	init = wasm_driver_net_init(mac);
+	if (init < 0) {
 		pr_info("kwnet: no host network\n");
 		return 0;
 	}
@@ -210,11 +237,29 @@ static int __init kwnet_init(void)
 		goto err_free;
 	}
 
+	if (init & KWNET_INIT_CAPS) {
+		hw_features = 0;
+		if (init & KWNET_INIT_F_SG)
+			hw_features |= NETIF_F_SG;
+		if (init & KWNET_INIT_F_HW_CSUM)
+			hw_features |= NETIF_F_HW_CSUM;
+		if (init & KWNET_INIT_F_TSO)
+			hw_features |= NETIF_F_TSO;
+		features = hw_features;
+		if (init & KWNET_INIT_F_RXCSUM)
+			features |= NETIF_F_RXCSUM;
+	} else {
+		hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO;
+		features = hw_features | NETIF_F_RXCSUM;
+	}
 	dev->netdev_ops = &kwnet_ops;
-	dev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO;
-	dev->features = dev->hw_features | NETIF_F_RXCSUM;
+	dev->hw_features = hw_features;
+	dev->features = features;
 	dev->max_mtu = 65535 - ETH_HLEN - 4;
-	dev->mtu = clamp_t(unsigned int, mtu, ETH_MIN_MTU, dev->max_mtu);
+	init_mtu = mtu ? mtu : (unsigned int)(init & KWNET_INIT_MTU_MASK);
+	if (!init_mtu)
+		init_mtu = ETH_DATA_LEN;
+	dev->mtu = clamp_t(unsigned int, init_mtu, ETH_MIN_MTU, dev->max_mtu);
 	if (is_valid_ether_addr(mac))
 		eth_hw_addr_set(dev, mac);
 	else
