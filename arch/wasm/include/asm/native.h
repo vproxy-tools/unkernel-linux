@@ -11,6 +11,10 @@ struct uk_yield_req;
 void uk_prepare_stack(struct task_struct *task);
 void uk_check_stack(struct task_struct *task);
 s64 uk_host_device(struct uk_yield_req *req);
+#ifdef CONFIG_SMP
+void uk_futex_wait(u32 *word, u32 expected, s64 timeout_ns);
+void uk_futex_wake(u32 *word);
+#endif
 
 static inline void *uk_gpa_to_ptr(unsigned long gpa, unsigned long len)
 {

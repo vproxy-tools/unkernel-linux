@@ -27,6 +27,49 @@ static inline void arch_local_irq_restore(unsigned long flags)
 	*(volatile unsigned long *)&wasm_irq_flags = flags;
 }
 #else
+#ifdef CONFIG_KW_NATIVE
+/*
+ * Native SMP: per-CPU IRQ flag and pending-word pointer indexed by the
+ * current CPU id stored at stack bottom + 24 (switch.S). Cache-line padded
+ * to avoid false sharing across CPUs.
+ */
+struct uk_cpu_irq_state {
+	unsigned long flags;
+	unsigned int *word;
+} __attribute__((aligned(128)));
+
+extern struct uk_cpu_irq_state uk_cpu_irqs[];
+
+static __always_inline unsigned int uk_raw_cpu(void)
+{
+	unsigned long sp;
+
+	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+	return *(unsigned int *)((sp & ~((1UL << 16) - 1UL)) + 24);
+}
+
+#define arch_local_save_flags arch_local_save_flags
+static __always_inline unsigned long arch_local_save_flags(void)
+{
+	return *(const volatile unsigned long *)&uk_cpu_irqs[uk_raw_cpu()].flags;
+}
+
+static __always_inline void kw_irq_flags_set(unsigned long flags)
+{
+	*(volatile unsigned long *)&uk_cpu_irqs[uk_raw_cpu()].flags = flags;
+	__asm__ volatile("" ::: "memory");
+}
+
+static __always_inline unsigned int *kw_this_irq_word_ptr(void)
+{
+	return uk_cpu_irqs[uk_raw_cpu()].word;
+}
+
+static __always_inline unsigned int kw_irq_pending(void)
+{
+	return *(const volatile unsigned int *)kw_this_irq_word_ptr();
+}
+#else
 #include <asm/asm.h>
 
 /*
@@ -64,6 +107,7 @@ static __always_inline unsigned int kw_irq_pending(void)
 			 "local.set %0" : "=r"(word));
 	return *word;
 }
+#endif /* CONFIG_KW_NATIVE */
 
 void kw_irq_enable_pending(void);
 
@@ -91,7 +135,7 @@ static __always_inline void arch_local_irq_disable(void)
 	kw_irq_flags_set(ARCH_IRQ_DISABLED);
 }
 #endif /* CONFIG_SMP */
-#endif /* __ASSEMBLER__ */
+#endif /* !__ASSEMBLER__ */
 
 #include <asm-generic/irqflags.h>
 

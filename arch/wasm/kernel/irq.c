@@ -22,6 +22,9 @@
 #include <asm/kwprof.h>
 #include <asm/park.h>
 #include <asm/time.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include <asm/wasm.h>
 
 /*
@@ -38,6 +41,13 @@ u32 wasm_host_irqs __aligned(KW_IRQ_WORD_ALIGN) __section(".data..kw_irq0");
 static u8 kw_irq0_pad[KW_IRQ_WORD_ALIGN - sizeof(u32)] __used __section(".data..kw_irq0");
 
 #ifdef CONFIG_SMP
+#ifdef CONFIG_KW_NATIVE
+struct uk_cpu_irq_state uk_cpu_irqs[NR_CPUS] = {
+	[0] = { .flags = ARCH_IRQ_DISABLED, .word = &wasm_host_irqs },
+};
+EXPORT_SYMBOL(uk_cpu_irqs);
+#endif
+
 /* The other CPUs' words (index 0 is unused: CPU 0's is wasm_host_irqs). */
 static struct {
 	u32 pending;
@@ -53,8 +63,12 @@ void kw_irq_raise(int cpu, u32 bits)
 	u32 *word = kw_irq_word_of(cpu);
 
 	atomic_or(bits, (atomic_t *)word);
+#ifdef CONFIG_KW_NATIVE
+	uk_futex_wake(word);
+#else
 	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
+#endif
 }
 
 /*
@@ -72,11 +86,15 @@ void kw_irq_words_reset(void)
 
 static u32 *kw_this_irq_word(void)
 {
+#ifdef CONFIG_KW_NATIVE
+	return kw_this_irq_word_ptr();
+#else
 	u32 *word;
 
 	__asm__ volatile("global.get kw_irq_word\n\t"
 			 "local.set %0" : "=r"(word));
 	return word;
+#endif
 }
 #endif
 
@@ -247,15 +265,21 @@ void arch_cpu_idle(void)
 	}
 
 #ifdef CONFIG_SMP
+#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
 	/* Stacks of tasks that moved away: dropped before this CPU sleeps. */
 	kw_stack_drain();
+#endif
 	if (!kw_irq_pending() && timeout != 0) {
 		if (smp_processor_id() == 0)
 			wasm_idle(timeout);	/* the host's devices may wake it too */
 		else
+#ifdef CONFIG_KW_NATIVE
+			uk_futex_wait(kw_this_irq_word(), 0, timeout);
+#else
 			/* Until an IPI (kw_irq_raise()) or the timer; no JSPI needed. */
 			__builtin_wasm_memory_atomic_wait32((int *)kw_this_irq_word(),
 							    0, timeout);
+#endif
 	}
 #else
 	if (!READ_ONCE(wasm_host_irqs) && timeout != 0)
@@ -291,8 +315,12 @@ void kw_cpu_relax(void)
 {
 	unsigned int pending = kw_irq_pending();
 
-	if (likely(!pending))
+	if (likely(!pending)) {
+#ifdef CONFIG_KW_NATIVE
+		__asm__ volatile("pause" ::: "memory");
+#endif
 		return;
+	}
 	if (arch_local_save_flags() == ARCH_IRQ_ENABLED) {
 		kw_irq_flags_set(ARCH_IRQ_DISABLED);
 		kw_irq_enable_pending();

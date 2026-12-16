@@ -16,6 +16,7 @@ void asm_offsets(void)
 	OFFSET(TASK_STRUCT_STACK, task_struct, stack);
 #ifdef CONFIG_KW_NATIVE
 	OFFSET(TASK_SP, task_struct, thread.sp);
+	DEFINE(_THREAD_SIZE, THREAD_SIZE);
 #endif
 	/* Kernel C stack starts below pt_regs at the top of the stack area. */
 	DEFINE(THREAD_STACK_START,

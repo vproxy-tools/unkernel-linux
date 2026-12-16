@@ -45,7 +45,8 @@ config WASM
 	select LOCK_MM_AND_FIND_VMA
 	select GENERIC_SMP_IDLE_THREAD if SMP
 	select ARCH_USE_QUEUED_RWLOCKS if SMP
-	select ARCH_TASKS_STAY_ON_CPU if SMP
+	select ARCH_TASKS_STAY_ON_CPU if SMP && !KW_NATIVE
+	select ARCH_SUPPORTS_SCHED_MC if SMP && KW_NATIVE
 
 # arm64 ELF userspace runs on the kwemu software CPU with real page tables
 # (fork, mmap, copy-on-write). The original linux-wasm NOMMU mode (programs
@@ -66,7 +67,6 @@ config KW_NATIVE
 # polled at user slice ends, in idle, when interrupts are enabled and in
 # cpu_relax(). Host devices stay on CPU 0.
 config SMP
-	depends on !KW_NATIVE
 	bool "Symmetric multi-processing (experimental)"
 	help
 	  Build a kernel that runs on as many CPUs as the host offers

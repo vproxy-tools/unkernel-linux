@@ -6,7 +6,11 @@
 #include <linux/memblock.h>
 #include <linux/random.h>
 #include <linux/sched/task_stack.h>
+#include <linux/preempt.h>
+#include <linux/smp.h>
 #include <linux/start_kernel.h>
+#include <asm/irq.h>
+#include <asm/irqflags.h>
 #include <asm/kwprof.h>
 #include <asm/native.h>
 #include <asm/random.h>
@@ -20,13 +24,25 @@ static const struct {
 } image_note __used __aligned(4) __section(".note.unkernel") = {
 	sizeof(UK_ELF_NOTE_NAME), sizeof(struct uk_image_info), UK_ELF_NOTE_TYPE_INFO,
 	UK_ELF_NOTE_NAME,
-	{ UK_RUNTIME_ABI_VERSION, UK_DEVICE_ABI_VERSION, UK_ARCH_X86_64, 0, THREAD_SIZE }
+	{
+		UK_RUNTIME_ABI_VERSION,
+		UK_DEVICE_ABI_VERSION,
+		UK_ARCH_X86_64,
+		IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0,
+		THREAD_SIZE,
+	}
 };
 
 unsigned long uk_phys_base;
+#ifndef CONFIG_SMP
 struct task_struct *uk_boot_cpu = &init_task;
+#else
+static u64 uk_host_vcpus[NR_CPUS];
+extern void kw_secondary_entry(struct task_struct *idle);
+#endif
 static struct uk_boot_info boot;
 static unsigned long peak;
+static u8 uk_host_stage[4096] __aligned(64);
 
 #define UK_CANARY 0x6b77537461636b21UL
 #define UK_PAINT  0xa5a5a5a5a5a5a5a5UL
@@ -35,6 +51,7 @@ static void stack_header(struct task_struct *p)
 {
 	unsigned long *base = task_stack_page(p);
 
+	BUG_ON(!IS_ALIGNED((unsigned long)base, THREAD_SIZE));
 	/* Word zero belongs to STACK_END_MAGIC. */
 	base[1] = (unsigned long)p;
 	base[2] = UK_CANARY;
@@ -55,16 +72,51 @@ void uk_prepare_stack(struct task_struct *p)
 	p->thread.sp = (unsigned long)sp;
 }
 
-static s64 host(u32 kind, u64 a0, u64 a1)
+static inline u64 current_host_vcpu(void)
 {
-	struct uk_yield_req req = { .kind = kind, .basic = { a0, a1 } };
-
-	return ((uk_yield_fn_t)boot.yield_entry)(boot.host_vcpu, &req);
+#ifdef CONFIG_SMP
+	return uk_host_vcpus[uk_raw_cpu()];
+#else
+	return boot.host_vcpu;
+#endif
 }
+
+static s64 host3(u32 kind, u64 a0, u64 a1, u64 a2)
+{
+	struct uk_yield_req req = { .kind = kind, .basic = { a0, a1, a2 } };
+
+	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), &req);
+}
+
+static inline s64 host(u32 kind, u64 a0, u64 a1)
+{
+	return host3(kind, a0, a1, 0);
+}
+
+#ifdef CONFIG_SMP
+static long uk_host_device_cpu0(void *arg)
+{
+	struct uk_yield_req *req = arg;
+
+	return ((uk_yield_fn_t)boot.yield_entry)(uk_host_vcpus[0], req);
+}
+
+static long uk_console_size_cpu0(void *arg)
+{
+	return (long)host(UK_YIELD_CON_SIZE, 0, 0);
+}
+#endif
 
 s64 uk_host_device(struct uk_yield_req *req)
 {
-	return ((uk_yield_fn_t)boot.yield_entry)(boot.host_vcpu, req);
+#ifdef CONFIG_SMP
+	if (unlikely(uk_raw_cpu() != 0)) {
+		if (!in_atomic() && !irqs_disabled())
+			return kw_host_call(uk_host_device_cpu0, req);
+		WARN_ON_ONCE(1);
+	}
+#endif
+	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), req);
 }
 
 void uk_check_stack(struct task_struct *p)
@@ -72,6 +124,7 @@ void uk_check_stack(struct task_struct *p)
 	unsigned long *base = task_stack_page(p);
 	unsigned long *top = (unsigned long *)task_pt_regs(p);
 	unsigned long *q = base + 4;
+	unsigned long used, cur;
 
 	if (unlikely(base[1] != (unsigned long)p || base[2] != UK_CANARY)) {
 		host(UK_YIELD_HALT, 253, 0);
@@ -80,7 +133,15 @@ void uk_check_stack(struct task_struct *p)
 	/* At switch-out (including TASK_DEAD), count touched words below pt_regs. */
 	while (q < top && *q == UK_PAINT)
 		q++;
-	peak = max(peak, (unsigned long)(top - q) * sizeof(*q));
+	used = (unsigned long)(top - q) * sizeof(*q);
+	cur = READ_ONCE(peak);
+	while (used > cur) {
+		unsigned long prev = cmpxchg(&peak, cur, used);
+
+		if (prev == cur)
+			break;
+		cur = prev;
+	}
 }
 
 void __init __noreturn uk_start(const struct uk_boot_info *info);
@@ -92,20 +153,81 @@ void __init __noreturn uk_start(const struct uk_boot_info *info)
 	uk_phys_base = boot.arena_base;
 	memory_start = CONFIG_KERNEL_START;
 	memory_end = boot.ram_size;
+#ifdef CONFIG_SMP
+	uk_host_vcpus[0] = boot.host_vcpu;
+#endif
 	stack_header(current);
 	if (boot.runtime_abi_version != UK_RUNTIME_ABI_VERSION ||
-	    boot.struct_size != sizeof(boot) || boot.nr_cpus != 1 ||
+	    boot.struct_size != sizeof(boot) ||
+#ifdef CONFIG_SMP
+	    boot.nr_cpus < 1 || boot.nr_cpus > NR_CPUS ||
+#else
+	    boot.nr_cpus != 1 ||
+#endif
 	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, THREAD_SIZE))
 		wasm_halt(1);
 
 	reg.host_irqs_gpa = uk_ptr_to_gpa(&wasm_host_irqs, sizeof(wasm_host_irqs));
 	reg.linux_banner_gpa = uk_ptr_to_gpa(linux_banner, 1);
 	reg.prof_gpa = uk_ptr_to_gpa(&kw_prof, sizeof(kw_prof));
+#ifdef CONFIG_SMP
+	reg.secondary_entry_va = (u64)(unsigned long)kw_secondary_entry;
+#else
 	reg.secondary_entry_va = 0;
-	if (host(UK_YIELD_REGISTER, uk_ptr_to_gpa(&reg, sizeof(reg)), 0))
+#endif
+	if (host3(UK_YIELD_REGISTER, uk_ptr_to_gpa(&reg, sizeof(reg)),
+		  uk_ptr_to_gpa(uk_host_stage, sizeof(uk_host_stage)),
+		  sizeof(uk_host_stage)))
 		wasm_halt(1);
 	start_kernel();
 }
+
+#ifdef CONFIG_SMP
+void uk_futex_wait(u32 *word, u32 expected, s64 timeout_ns)
+{
+	host3(UK_YIELD_FUTEX_WAIT, uk_ptr_to_gpa(word, sizeof(*word)),
+	      (u64)expected, (u64)timeout_ns);
+}
+
+void uk_futex_wake(u32 *word)
+{
+	host(UK_YIELD_FUTEX_WAKE, uk_ptr_to_gpa(word, sizeof(*word)), 0);
+}
+
+unsigned long wasm_init_flag(void)
+{
+	return 0;
+}
+
+int wasm_cpu_count(void)
+{
+	return (int)boot.nr_cpus;
+}
+
+int wasm_cpu_start(int cpu, struct task_struct *idle)
+{
+	unsigned long *base = task_stack_page(idle);
+	unsigned long *top = (unsigned long *)task_pt_regs(idle);
+	unsigned long stack_top = ALIGN_DOWN((unsigned long)base + THREAD_SIZE - sizeof(struct pt_regs), 16);
+	struct uk_cpu_start_arg arg;
+
+	if (cpu <= 0 || cpu >= NR_CPUS)
+		return -EINVAL;
+	stack_header(idle);
+	((u32 *)base)[6] = (u32)cpu;
+	memset(base + 4, 0xa5, (char *)top - (char *)(base + 4));
+	uk_cpu_irqs[cpu].flags = ARCH_IRQ_DISABLED;
+	uk_cpu_irqs[cpu].word = kw_irq_word_of(cpu);
+
+	arg.cpu = (u32)cpu;
+	arg._pad = 0;
+	arg.idle_va = (u64)(unsigned long)idle;
+	arg.stack_top_va = (u64)stack_top;
+	arg.vcpu_slot_gpa = uk_ptr_to_gpa(&uk_host_vcpus[cpu], sizeof(uk_host_vcpus[cpu]));
+	arg.irq_word_gpa = uk_ptr_to_gpa(kw_irq_word_of(cpu), sizeof(u32));
+	return (int)host(UK_YIELD_CPU_START, uk_ptr_to_gpa(&arg, sizeof(arg)), 0);
+}
+#endif
 
 void __init wasm_setup_cmdline(void)
 {
@@ -171,6 +293,10 @@ ssize_t wasm_console_read(u8 *buf, size_t count)
 
 u32 wasm_driver_console_size(void)
 {
+#ifdef CONFIG_SMP
+	if (unlikely(uk_raw_cpu() != 0) && !in_atomic() && !irqs_disabled())
+		return (u32)kw_host_call(uk_console_size_cpu0, NULL);
+#endif
 	return host(UK_YIELD_CON_SIZE, 0, 0);
 }
 
@@ -188,7 +314,7 @@ void __noreturn wasm_halt(int code)
 	uk_check_stack(current);
 	n = scnprintf(buf, sizeof(buf),
 		      "native stack peak %lu/%zu bytes below pt_regs, canary OK\n",
-		      peak, THREAD_SIZE - sizeof(struct pt_regs) - 32);
+		      READ_ONCE(peak), THREAD_SIZE - sizeof(struct pt_regs) - 32);
 	wasm_console_write(buf, n);
 	host(UK_YIELD_HALT, code, 0);
 	BUG();

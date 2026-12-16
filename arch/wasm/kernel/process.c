@@ -60,18 +60,6 @@
  * and the exit work (asm/entry-common.h) then releases the task, which the
  * stopper moves as soon as it is off the CPU.
  */
-#define KW_STACK_DROPS	32
-
-struct kw_stack_drops {
-	raw_spinlock_t lock;
-	unsigned int n;
-	struct task_struct *task[KW_STACK_DROPS];
-};
-
-static DEFINE_PER_CPU(struct kw_stack_drops, kw_stack_drops) = {
-	.lock = __RAW_SPIN_LOCK_UNLOCKED(kw_stack_drops.lock),
-};
-
 /* /proc/kwmove */
 struct kw_move_stats {
 	unsigned long released;		/* user tasks switched out where they may move */
@@ -85,6 +73,19 @@ struct kw_move_stats {
 };
 
 static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
+
+#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+#define KW_STACK_DROPS	32
+
+struct kw_stack_drops {
+	raw_spinlock_t lock;
+	unsigned int n;
+	struct task_struct *task[KW_STACK_DROPS];
+};
+
+static DEFINE_PER_CPU(struct kw_stack_drops, kw_stack_drops) = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(kw_stack_drops.lock),
+};
 
 /* @t started on a fresh stack here: @cpu's host must drop its old one. */
 static void kw_stack_drop(int cpu, struct task_struct *t)
@@ -135,6 +136,7 @@ void kw_stack_drops_reset(void)
 	for_each_possible_cpu(cpu)
 		WRITE_ONCE(per_cpu_ptr(&kw_stack_drops, cpu)->n, 0);
 }
+#endif /* CONFIG_ARCH_TASKS_STAY_ON_CPU */
 
 static int kw_move_show(struct seq_file *m, void *v)
 {
@@ -171,7 +173,7 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
 {
 	int is_new = 0;
 
-#ifdef CONFIG_SMP
+#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
 	int cpu = smp_processor_id();
 
 	kw_stack_drain();
@@ -203,6 +205,18 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
 	}
 	if (is_new)
 		next->thread.stack_cpu = cpu;
+#elif defined(CONFIG_SMP)
+	int cpu = smp_processor_id();
+
+	/* Native SMP: task stacks live in shared RAM and migrate freely across CPUs. */
+	if (test_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN)) {
+		clear_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN);
+		next->thread.stack_cpu = cpu;
+		is_new = 1;
+	} else if (unlikely(next->thread.stack_cpu != cpu)) {
+		next->thread.stack_cpu = cpu;
+		this_cpu_inc(kw_move_stats.moved);
+	}
 #else
 	if (task_thread_info(next)->flags & _TIF_NEVER_RUN) {
 		task_thread_info(next)->flags &= ~_TIF_NEVER_RUN;
@@ -219,7 +233,7 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
 				READ_ONCE(prev->__state) == TASK_DEAD);
 }
 
-#ifdef CONFIG_SMP
+#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
 /*
  * A kthread is about to sleep with nothing on its stack that it needs
  * again (a new one waiting for its first wakeup, a park before its
@@ -379,7 +393,7 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
 {
 	struct pt_regs *regs = current_pt_regs();
 
-#ifdef CONFIG_SMP
+#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
 	/* A parked task is still held here from before it parked (park.c). */
 	if (unlikely(READ_ONCE(current->thread.park_state) != KW_PARK_NONE))
 		kw_park_resume(prev);
@@ -410,8 +424,18 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
 
 	if (current->thread.fn) {
 		/* Kernel thread. Returns only after a successful kernel_execve(). */
+#if defined(CONFIG_SMP) && !defined(CONFIG_ARCH_TASKS_STAY_ON_CPU)
+		bool pin_init = (current->pid == 1);
+
+		if (pin_init)
+			migrate_disable();
+#endif
 		current->thread.fn(current->thread.fn_arg);
 		current->thread.fn = NULL;
+#if defined(CONFIG_SMP) && !defined(CONFIG_ARCH_TASKS_STAY_ON_CPU)
+		if (pin_init)
+			migrate_enable();
+#endif
 	}
 
 	syscall_exit_to_user_mode(regs);
@@ -449,7 +473,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	p->thread.park_fn = NULL;
 	p->thread.park_arg = NULL;
 	p->thread.park_state = KW_PARK_NONE;
-#ifdef CONFIG_SMP
+#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
 	p->thread.restart_fn = NULL;
 	p->thread.movable = 0;
 	p->thread.move_to = 0;
@@ -461,6 +485,11 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	 */
 	p->migration_disabled = 0;
 	p->cpus_ptr = &p->cpus_mask;
+#elif defined(CONFIG_SMP)
+	p->thread.restart_fn = NULL;
+	p->thread.movable = 0;
+	p->thread.move_to = 0;
+	clear_ti_thread_flag(task_thread_info(p), TIF_KW_MOVE);
 #endif
 
 	return 0;

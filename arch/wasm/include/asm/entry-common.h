@@ -5,7 +5,7 @@
 
 #include <asm/stacktrace.h>
 
-#ifdef CONFIG_SMP
+#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
 /*
  * A user task's stack lives in the host thread of its CPU; it may move to
  * another CPU only at the reschedule on its way to user mode, and starts

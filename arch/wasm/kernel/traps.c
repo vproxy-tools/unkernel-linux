@@ -144,10 +144,10 @@ static void do_user_interrupt(struct pt_regs *regs)
 
 void __noreturn user_mode_loop(struct pt_regs *regs)
 {
-	struct kw_cpu *cpu = wasm_kw_cpu;
 	unsigned int ev;
 
 	for (;;) {
+		struct kw_cpu *cpu = wasm_kw_cpu;
 		u64 prof_rest, step_rest = 0;
 		bool prof, step;
 
@@ -248,7 +248,7 @@ resume:
 		case KW_EV_BUDGET:
 		case KW_EV_INTERRUPT:
 			do_user_interrupt(regs);
-			cpu->budget = KW_SLICE;
+			wasm_kw_cpu->budget = KW_SLICE;
 			break;
 		default:
 			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);

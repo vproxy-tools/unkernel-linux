@@ -40,6 +40,9 @@
 #include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <asm/irq.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include <asm/wasm.h>
 
 bool kw_spin_unfair __read_mostly = true;
@@ -68,11 +71,15 @@ static DEFINE_PER_CPU(void *, kw_csd_waiting);
 
 static __always_inline u32 *kw_word(void)
 {
+#ifdef CONFIG_KW_NATIVE
+	return kw_this_irq_word_ptr();
+#else
 	u32 *word;
 
 	__asm__ volatile("global.get kw_irq_word\n\t"
 			 "local.set %0" : "=r"(word));
 	return word;
+#endif
 }
 
 static __always_inline u64 kw_now(void)
@@ -135,8 +142,12 @@ static void kw_block(u32 *word)
 		return;
 	if (cur && arch_local_save_flags() == ARCH_IRQ_ENABLED)
 		return;
+#ifdef CONFIG_KW_NATIVE
+	uk_futex_wait(word, cur, (s64)READ_ONCE(kw_spin_sleep_us) * NSEC_PER_USEC);
+#else
 	__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur,
 			(u64)READ_ONCE(kw_spin_sleep_us) * NSEC_PER_USEC);
+#endif
 }
 
 /*

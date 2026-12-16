@@ -160,6 +160,11 @@ static int __init hvc_wasm_init(void)
 	if (request_irq(WASM_IRQ_CONSOLE, hvc_wasm_input_irq, 0, "hvc_wasm",
 			NULL))
 		pr_warn("hvc_wasm: no input interrupt, polling\n");
+#ifdef CONFIG_SMP
+	local_irq_disable();
+	hvc_wasm_pull();
+	local_irq_enable();
+#endif
 #endif
 	return 0;
 }

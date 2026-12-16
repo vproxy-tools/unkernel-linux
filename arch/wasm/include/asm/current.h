@@ -12,8 +12,18 @@
 struct task_struct;
 
 #ifdef CONFIG_KW_NATIVE
+#ifdef CONFIG_SMP
+static __always_inline struct task_struct *get_current(void)
+{
+	unsigned long sp;
+
+	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+	return *(struct task_struct **)((sp & ~(THREAD_SIZE - 1UL)) + 8);
+}
+#else
 extern struct task_struct *uk_boot_cpu;
 #define get_current() (uk_boot_cpu)
+#endif
 #else
 static __always_inline struct task_struct *get_current(void)
 {

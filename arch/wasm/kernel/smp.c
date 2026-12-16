@@ -29,6 +29,9 @@
 #include <asm/kwcpu.h>
 #include <asm/park.h>
 #include <asm/time.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include <asm/wasm.h>
 
 static DECLARE_COMPLETION(cpu_running);
@@ -76,18 +79,22 @@ int __cpu_up(unsigned int cpu, struct task_struct *tidle)
 	return 0;
 }
 
+#ifndef CONFIG_KW_NATIVE
 static void kw_irq_word_set(u32 *word)
 {
 	__asm__ volatile("local.get %0\n\t"
 			 "global.set kw_irq_word" : : "r"(word) : "memory");
 }
+#endif
 
 asmlinkage void __noreturn kw_secondary_start(void)
 {
 	unsigned int cpu = smp_processor_id();
 	struct mm_struct *mm = &init_mm;
 
+#ifndef CONFIG_KW_NATIVE
 	kw_irq_word_set(kw_irq_word_of(cpu));
+#endif
 	/* The idle task runs on this, the thread's first stack. */
 	current_thread_info()->flags &= ~_TIF_NEVER_RUN;
 	current->thread.stack_cpu = cpu;
@@ -144,7 +151,7 @@ void arch_send_call_function_ipi_mask(const struct cpumask *mask)
 
 static void __noreturn kw_ipi_stop(void)
 {
-	static int never;
+	static u32 never;
 
 	set_cpu_online(smp_processor_id(), false);
 	local_irq_disable();
@@ -162,7 +169,11 @@ static void __noreturn kw_ipi_stop(void)
 			xchg(kw_irq_word_of(0), 0);
 			wasm_idle(-1);
 		} else
-			__builtin_wasm_memory_atomic_wait32(&never, 0, -1);
+#ifdef CONFIG_KW_NATIVE
+			uk_futex_wait(&never, 0, -1);
+#else
+			__builtin_wasm_memory_atomic_wait32((int *)&never, 0, -1);
+#endif
 	}
 }
 
@@ -179,9 +190,23 @@ void kw_handle_ipis(u32 bits)
 long kw_host_call(long (*fn)(void *), void *arg)
 {
 	might_sleep();
+#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
 	/* A task in the kernel stays on its CPU (ARCH_TASKS_STAY_ON_CPU). */
 	if (!raw_smp_processor_id())
 		return fn(arg);
+#else
+	if (!raw_smp_processor_id()) {
+		long ret;
+
+		migrate_disable();
+		if (!raw_smp_processor_id()) {
+			ret = fn(arg);
+			migrate_enable();
+			return ret;
+		}
+		migrate_enable();
+	}
+#endif
 	return work_on_cpu(0, fn, arg);
 }
 
