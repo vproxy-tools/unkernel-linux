@@ -103,11 +103,11 @@ static int __init kw_prof_init(void)
 
 	for_each_possible_cpu(cpu)
 #ifdef CONFIG_SMP
-		kw_prof.irq_word[cpu] = (u32)(unsigned long)kw_irq_word_of(cpu);
+		kw_prof.irq_word[cpu] = __pa(kw_irq_word_of(cpu));
 #else
-		kw_prof.irq_word[cpu] = (u32)(unsigned long)&wasm_host_irqs;
+		kw_prof.irq_word[cpu] = __pa(&wasm_host_irqs);
 #endif
-	kw_prof.files = (u32)(unsigned long)kw_prof_files;
+	kw_prof.files = __pa(kw_prof_files);
 	return 0;
 }
 early_initcall(kw_prof_init);

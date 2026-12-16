@@ -48,6 +48,9 @@ void kw_cond_resched_poll(void);
 #define arch_cond_resched_poll kw_cond_resched_poll
 
 struct thread_struct {
+#ifdef CONFIG_KW_NATIVE
+	unsigned long sp;
+#endif
 	int (*fn)(void *);	/* kernel thread entry (until first run) */
 	void *fn_arg;
 	/* Parking (kernel/park.c): how the task resumes on a fresh stack. */

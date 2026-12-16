@@ -45,3 +45,10 @@ static const pgprot_t protection_map[16] = {
 	[VM_SHARED | VM_EXEC | VM_WRITE | VM_READ]	= PAGE_SHARED_EXEC
 };
 DECLARE_VM_GET_PAGE_PROT
+
+#ifdef CONFIG_KW_NATIVE
+/* The loader keeps init text executable and read-only. */
+void __init free_initmem(void)
+{
+}
+#endif

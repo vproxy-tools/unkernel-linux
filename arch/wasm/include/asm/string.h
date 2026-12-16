@@ -3,6 +3,7 @@
 #ifndef _ASM_WASM_STRING_H
 #define _ASM_WASM_STRING_H
 
+#ifndef CONFIG_KW_NATIVE
 #define __HAVE_ARCH_MEMSET
 static inline void *memset(void *dst, int value, size_t size)
 {
@@ -27,4 +28,5 @@ static inline void *memmove(void *dst, const void *src, size_t size)
 	return dst;
 }
 
+#endif
 #endif /* _ASM_WASM_STRING_H */

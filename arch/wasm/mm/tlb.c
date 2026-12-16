@@ -52,7 +52,7 @@ static int __init kw_cpu_setup(void)
 		      kw_abi_version(), KW_ABI_VERSION);
 	kw_cpu_init(cpu);
 	kw_isa_init(cpu);
-	cpu->phys_base = 0;
+	cpu->phys_base = PAGE_OFFSET;
 	cpu->irq_pending = &wasm_host_irqs;
 	kw_set_pgd(cpu, __pa(swapper_pg_dir));
 	kw_loaded_mm = &init_mm;
@@ -68,7 +68,7 @@ void kw_cpu_start(void)
 
 	kw_cpu_init(cpu);
 	kw_set_isa(cpu, kw_isa_enabled());
-	cpu->phys_base = 0;
+	cpu->phys_base = PAGE_OFFSET;
 	cpu->irq_pending = kw_irq_word_of(smp_processor_id());
 	kw_set_pgd(cpu, __pa(swapper_pg_dir));
 	kw_loaded_mm = &init_mm;

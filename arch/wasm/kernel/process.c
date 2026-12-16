@@ -2,7 +2,8 @@
 /*
  * Tasks and context switching.
  *
- * Every kernel task runs on its own Wasm stack. __switch_to() calls the host
+ * Native UP switches the task stack directly (switch.S).
+ * On Wasm every task runs on its own Wasm stack. __switch_to() calls the host
  * (wasm_switch_to, a JSPI suspending import) which suspends the current stack
  * and resumes the next task's suspended stack, or starts a new one through
  * the ret_from_fork export. The kernel C stack (__stack_pointer) and
@@ -25,6 +26,9 @@
 #include <asm/kw_emu.h>
 #include <asm/kwcpu.h>
 #include <asm/park.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include <asm/wasm.h>
 
 #ifdef CONFIG_SMP
@@ -206,6 +210,11 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
 	}
 #endif
 
+#ifdef CONFIG_KW_NATIVE
+	uk_check_stack(prev);
+	if (is_new)
+		uk_prepare_stack(next);
+#endif
 	return wasm_arch_switch(prev, next, is_new,
 				READ_ONCE(prev->__state) == TASK_DEAD);
 }

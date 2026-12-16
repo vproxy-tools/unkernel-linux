@@ -256,7 +256,7 @@ void *kw_user_addr(const void __user *uaddr, size_t len, bool write)
 				kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
 						   (addr & PAGE_MASK) + PAGE_SIZE);
 			}
-			return (void *)((__page_val_to_pfn(v) << PAGE_SHIFT) |
+			return __va((__page_val_to_pfn(v) << PAGE_SHIFT) |
 					(addr & ~PAGE_MASK));
 		}
 

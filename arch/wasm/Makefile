@@ -6,6 +6,11 @@ KBUILD_DEFCONFIG := kw_defconfig
 UTS_MACHINE := aarch64
 
 KCFLAGS += -nostdlib -fno-builtin
+ifeq ($(KW_NATIVE),x86_64)
+KCFLAGS += -fPIE -mno-red-zone
+KAFLAGS += -fPIE -mno-red-zone
+LDFLAGS_vmlinux += -pie --no-dynamic-linker -Bsymbolic --no-undefined -z notext
+else
 KCFLAGS += -march=wasm64
 KAFLAGS += -march=wasm64
 KBUILD_LDFLAGS += -mwasm64
@@ -48,6 +53,8 @@ LDFLAGS_vmlinux += --export-if-defined=__wasm_init_memory_flag
 LDFLAGS_vmlinux += --export-if-defined=kw_abi_version
 LDFLAGS_vmlinux += --export-if-defined=kw_debug_stats
 LDFLAGS_vmlinux += --export-if-defined=kw_debug_cpu_of_jit_buf
+
+endif
 
 core-y += arch/wasm/kernel/
 core-y += arch/wasm/mm/

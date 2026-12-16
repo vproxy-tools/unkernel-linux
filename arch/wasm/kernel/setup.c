@@ -18,6 +18,7 @@ EXPORT_SYMBOL(memory_start);
 unsigned long memory_end;
 EXPORT_SYMBOL(memory_end);
 
+#ifndef CONFIG_KW_NATIVE
 __visible unsigned long wasm_memory_size(void)
 {
 	return __builtin_wasm_memory_size(0);
@@ -27,6 +28,7 @@ __visible unsigned long wasm_memory_grow(unsigned long delta_pages)
 {
 	return __builtin_wasm_memory_grow(0, delta_pages);
 }
+#endif
 
 void __init setup_arch(char **cmdline_p)
 {

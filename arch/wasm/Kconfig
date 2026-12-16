@@ -53,6 +53,10 @@ config WASM
 config MMU
 	def_bool y
 
+# KW_NATIVE also selects the compiler target before Kconfig runs.
+config KW_NATIVE
+	def_bool "$(KW_NATIVE)" = "x86_64"
+
 # One instance of the kernel module per CPU, each on its own host thread
 # (a worker), all on one shared memory (KW_SHARED_MEMORY in the arch
 # Makefile). A task's wasm stack lives in the thread that started it, so
@@ -62,6 +66,7 @@ config MMU
 # polled at user slice ends, in idle, when interrupts are enabled and in
 # cpu_relax(). Host devices stay on CPU 0.
 config SMP
+	depends on !KW_NATIVE
 	bool "Symmetric multi-processing (experimental)"
 	help
 	  Build a kernel that runs on as many CPUs as the host offers
@@ -74,7 +79,9 @@ config SMP
 # Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
 # and the snapshots built on it (kernel.md, Parking).
 config KW_PARK
-	def_bool y
+	bool "Task parking"
+	default y
+	depends on !KW_NATIVE
 
 config 64BIT
 	def_bool y

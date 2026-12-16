@@ -74,7 +74,10 @@
  *
  * UML/x86_64 needs the same packing as x86_64
  */
-#ifdef __x86_64__
+/* Native wasm uses the arm64 userspace layout on x86-64 hosts. */
+#if defined(__KERNEL__) && defined(CONFIG_KW_NATIVE)
+#define EPOLL_PACKED
+#elif defined(__x86_64__)
 #define EPOLL_PACKED __attribute__((packed))
 #else
 #define EPOLL_PACKED

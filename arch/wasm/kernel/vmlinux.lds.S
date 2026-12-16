@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <asm/asm-offsets.h>
+#ifdef CONFIG_KW_NATIVE
+#include "native.lds.h"
+#else
 
 #include <asm/vmlinux.lds.h>
 #include <asm/thread_info.h>
@@ -104,3 +107,4 @@ SECTIONS
  * assignments have to happen after the symbol has been placed into the output.
  */
 jiffies = jiffies_64;
+#endif

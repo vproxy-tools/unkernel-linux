@@ -124,6 +124,8 @@ static u32 wasm_pending_irqs(void)
 
 	if (pending)
 		pending = xchg(word, 0);
+#elif defined(CONFIG_KW_NATIVE)
+	u32 pending = xchg(&wasm_host_irqs, 0);
 #else
 	u32 pending = READ_ONCE(wasm_host_irqs);
 

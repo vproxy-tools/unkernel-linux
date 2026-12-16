@@ -30,6 +30,7 @@
 #define __ASM_DECL(name, type) __asm__ (".globaltype " #name ", " type "\n\t");
 #endif
 
+#ifndef CONFIG_KW_NATIVE
 __ASM_DECL(__stack_pointer, iLONG)
 __ASM_DECL(current, iLONG)
 
@@ -41,4 +42,5 @@ __ASM_DECL(current, iLONG)
 #define WASM_MEMORY_GROW	INSN_32_64(memory.grow 0, call wasm_memory_grow)
 #endif
 
+#endif
 #endif /* _ASM_WASM_ASM_H */

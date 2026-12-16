@@ -26,8 +26,12 @@
  * Functions marked (JSPI) may suspend the current Wasm stack: in the
  * JavaScript host they are WebAssembly.Suspending imports.
  */
+#ifdef CONFIG_KW_NATIVE
+#define __unkernel_import(name)
+#else
 #define __unkernel_import(name) \
 	__attribute__((import_module("unkernel"), import_name(#name)))
+#endif
 
 struct task_struct;
 

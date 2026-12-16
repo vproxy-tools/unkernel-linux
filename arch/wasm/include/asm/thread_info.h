@@ -12,7 +12,11 @@
  * engine's own stack (one per task, switched with JSPI), so usage is modest,
  * but the emulator and deep VFS paths share it: use 16 KiB.
  */
-#define THREAD_SIZE_ORDER	(2)
+#ifdef CONFIG_KW_NATIVE
+#define THREAD_SIZE_ORDER	4
+#else
+#define THREAD_SIZE_ORDER	2
+#endif
 #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
 #define THREAD_MASK		(~(THREAD_SIZE - 1))
 

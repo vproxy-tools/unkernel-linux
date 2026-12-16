@@ -19,10 +19,17 @@
 #define WASM_PAGE_SHIFT		16
 #define WASM_PAGE_SIZE		(1UL << WASM_PAGE_SHIFT)
 
-#define PAGE_OFFSET		(0UL)
+#ifdef CONFIG_KW_NATIVE
+#define PAGE_OFFSET		(uk_phys_base)
+#else
+#define PAGE_OFFSET (0UL)
+#endif
 #define ARCH_PFN_OFFSET		(0UL)
 
 #ifndef __ASSEMBLER__
+#ifdef CONFIG_KW_NATIVE
+extern unsigned long uk_phys_base;
+#endif
 
 #define clear_page(page)	memset((page), 0, PAGE_SIZE)
 #define copy_page(to, from)	memcpy((to), (from), PAGE_SIZE)
@@ -52,8 +59,8 @@ typedef struct page *pgtable_t;
 #define __pgd(x)	((pgd_t) { (x) })
 #define __pgprot(x)	((pgprot_t) { (x) })
 
-#define __va(x)		((void *)((unsigned long)(x)))
-#define __pa(x)		((unsigned long)(x))
+#define __va(x)		((void *)((unsigned long)(x) + PAGE_OFFSET))
+#define __pa(x)		((unsigned long)(x) - PAGE_OFFSET)
 #define __pa_symbol(x)	__pa(x)
 #define phys_to_virt(x)	__va(x)
 #define virt_to_phys(x)	__pa(x)
@@ -67,8 +74,8 @@ typedef struct page *pgtable_t;
 extern unsigned long memory_start;
 extern unsigned long memory_end;
 
-#define virt_addr_valid(kaddr)	((unsigned long)(kaddr) >= memory_start && \
-				 (unsigned long)(kaddr) < memory_end)
+#define virt_addr_valid(kaddr)	(__pa(kaddr) >= memory_start && \
+				 __pa(kaddr) < memory_end)
 
 #include <asm-generic/memory_model.h>
 #include <asm-generic/getorder.h>

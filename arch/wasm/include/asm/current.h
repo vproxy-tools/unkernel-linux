@@ -11,6 +11,10 @@
 
 struct task_struct;
 
+#ifdef CONFIG_KW_NATIVE
+extern struct task_struct *uk_boot_cpu;
+#define get_current() (uk_boot_cpu)
+#else
 static __always_inline struct task_struct *get_current(void)
 {
 	struct task_struct *current_task;
@@ -22,6 +26,7 @@ static __always_inline struct task_struct *get_current(void)
 	return current_task;
 }
 
+#endif
 #define current (get_current())
 
 #endif /* !__ASSEMBLER__ */
