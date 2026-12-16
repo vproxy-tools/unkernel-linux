@@ -76,6 +76,7 @@
 #include <linux/init.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <sound/core.h>
@@ -500,6 +501,7 @@ static const struct snd_pcm_ops kwsnd_ops = {
 
 static int __init kwsnd_init(void)
 {
+	struct platform_device *pdev;
 	struct snd_card *card;
 	struct snd_pcm *pcm;
 	long pref = wasm_driver_sound_init();
@@ -512,9 +514,14 @@ static int __init kwsnd_init(void)
 	}
 	capture = pref & KWSND_INIT_CAPTURE;
 	pref &= ~KWSND_INIT_CAPTURE;
-	err = snd_card_new(NULL, -1, "kwsnd", THIS_MODULE, 0, &card);
-	if (err)
+	pdev = platform_device_register_simple("kwsnd", PLATFORM_DEVID_NONE, NULL, 0);
+	if (IS_ERR(pdev))
+		return PTR_ERR(pdev);
+	err = snd_card_new(&pdev->dev, -1, "kwsnd", THIS_MODULE, 0, &card);
+	if (err) {
+		platform_device_unregister(pdev);
 		return err;
+	}
 	strscpy(card->driver, "kwsnd");
 	strscpy(card->shortname, "unkernel audio");
 	/* Programs may pick any rate; this is the one the host plays natively. */
@@ -543,6 +550,7 @@ static int __init kwsnd_init(void)
 
 err_free:
 	snd_card_free(card);
+	platform_device_unregister(pdev);
 	return err;
 }
 device_initcall(kwsnd_init);

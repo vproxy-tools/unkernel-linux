@@ -62,6 +62,11 @@ static s64 host(u32 kind, u64 a0, u64 a1)
 	return ((uk_yield_fn_t)boot.yield_entry)(boot.host_vcpu, &req);
 }
 
+s64 uk_host_device(struct uk_yield_req *req)
+{
+	return ((uk_yield_fn_t)boot.yield_entry)(boot.host_vcpu, req);
+}
+
 void uk_check_stack(struct task_struct *p)
 {
 	unsigned long *base = task_stack_page(p);

@@ -7,9 +7,11 @@
 #define PCI_IOBASE ((void __iomem *)sizeof(long))
 
 /* No MMIO devices; "I/O memory" is just memory. */
+#include <asm/page.h>
+
 static inline void __iomem *ioremap(phys_addr_t addr, size_t size)
 {
-	return (void __iomem *)(unsigned long)addr;
+	return (void __iomem *)__va(addr);
 }
 #define ioremap ioremap
 

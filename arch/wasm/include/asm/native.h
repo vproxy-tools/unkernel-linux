@@ -7,8 +7,10 @@
 #include <asm/page.h>
 
 struct task_struct;
+struct uk_yield_req;
 void uk_prepare_stack(struct task_struct *task);
 void uk_check_stack(struct task_struct *task);
+s64 uk_host_device(struct uk_yield_req *req);
 
 static inline void *uk_gpa_to_ptr(unsigned long gpa, unsigned long len)
 {
@@ -18,12 +20,26 @@ static inline void *uk_gpa_to_ptr(unsigned long gpa, unsigned long len)
 	return __va(gpa);
 }
 
+static inline void *uk_gpa_to_ptr_opt(u64 gpa)
+{
+	if (!gpa)
+		return NULL;
+	return uk_gpa_to_ptr(gpa, 1);
+}
+
 static inline u32 uk_ptr_to_gpa(const void *p, unsigned long len)
 {
 	if (!p && !len)
 		return 0;
 	BUG_ON(!virt_addr_valid(p) || len > memory_end - __pa(p));
 	return __pa(p);
+}
+
+static inline u64 uk_ptr_to_gpa_opt(const void *p)
+{
+	if (!p)
+		return 0;
+	return uk_ptr_to_gpa(p, 1);
 }
 
 #endif

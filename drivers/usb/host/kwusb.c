@@ -455,10 +455,10 @@ static int kwusb_urb_enqueue(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_fla
 	k->x.length = len;
 	k->x.maxpacket = usb_endpoint_maxp(desc);
 	k->x.interval = urb->interval;
-	k->x.setup = (uintptr_t)urb->setup_packet;
+	k->x.setup = urb->setup_packet ? __pa(urb->setup_packet) : 0;
 	if (usb_pipeisoc(urb->pipe)) {
 		k->x.npackets = urb->number_of_packets;
-		k->x.iso = (uintptr_t)urb->iso_frame_desc;
+		k->x.iso = __pa(urb->iso_frame_desc);
 		urb->error_count = 0;
 		if (urb->transfer_flags & URB_ISO_ASAP)
 			urb->start_frame = hcd->driver->get_frame_number(hcd);
@@ -473,13 +473,13 @@ static int kwusb_urb_enqueue(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_fla
 
 			if (!n)
 				break;
-			k->x.seg[nseg].addr = (uintptr_t)sg_virt(sg);
+			k->x.seg[nseg].addr = __pa(sg_virt(sg));
 			k->x.seg[nseg].len = n;
 			nseg++;
 			left -= n;
 		}
 	} else if (len) {
-		k->x.seg[0].addr = (uintptr_t)urb->transfer_buffer;
+		k->x.seg[0].addr = __pa(urb->transfer_buffer);
 		k->x.seg[0].len = len;
 	}
 	k->x.nseg = nseg;

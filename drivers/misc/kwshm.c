@@ -308,7 +308,7 @@ static int kwshm_attach(struct kwshm_export_rec *e, struct kwshm_pins *p)
 		for (j = i ? 0 : p->first >> PAGE_SHIFT;
 		     j < folio_nr_pages(f) && k < p->npages; j++)
 			/* Guest RAM is below 4 GiB (the lowered build relies on it too). */
-			tab[k++] = (u32)(unsigned long)folio_address(f) + (j << PAGE_SHIFT);
+			tab[k++] = (u32)__pa(folio_address(f)) + (j << PAGE_SHIFT);
 	}
 	kwshm_host_attach(e->id, e->flags, e->gen, p->size, tab, k);
 	kvfree(tab);

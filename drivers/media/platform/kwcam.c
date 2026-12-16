@@ -940,6 +940,7 @@ static int __init kwcam_init(void)
 	kwcam_fill_fmt(&cam->fmt, cam->formats[0], 640, 480);
 	cam->fps = kwcam_rates[0];
 
+	strscpy(cam->v4l2_dev.name, "kwcam", sizeof(cam->v4l2_dev.name));
 	err = v4l2_device_register(&cam->pdev->dev, &cam->v4l2_dev);
 	if (err)
 		goto err_pdev;

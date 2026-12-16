@@ -187,7 +187,7 @@ static blk_status_t kwblk_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	if (req->op == KWBLK_OP_READ || req->op == KWBLK_OP_WRITE) {
 		rq_for_each_segment(bv, rq, iter) {
-			u64 addr = (u64)(unsigned long)bvec_virt(&bv);
+			u64 addr = (u64)__pa(bvec_virt(&bv));
 
 			/* Merge physically contiguous pieces. */
 			if (n && req->segs[n - 1].addr + req->segs[n - 1].len == addr) {
