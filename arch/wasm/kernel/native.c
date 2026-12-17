@@ -5,6 +5,7 @@
 #include <linux/initrd.h>
 #include <linux/memblock.h>
 #include <linux/random.h>
+#include <linux/page_reporting.h>
 #include <linux/sched/task_stack.h>
 #include <linux/preempt.h>
 #include <linux/smp.h>
@@ -17,6 +18,12 @@
 #include <asm/wasm.h>
 #include <uk_runtime_abi.h>
 
+#ifdef __aarch64__
+#define UK_BASE_ALIGN SZ_16K
+#else
+#define UK_BASE_ALIGN THREAD_SIZE
+#endif
+
 static const struct {
 	u32 namesz, descsz, type;
 	char name[12];
@@ -27,8 +34,14 @@ static const struct {
 	{
 		UK_RUNTIME_ABI_VERSION,
 		UK_DEVICE_ABI_VERSION,
+#ifdef __aarch64__
+		UK_ARCH_AARCH64,
+#else
 		UK_ARCH_X86_64,
-		IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0,
+#endif
+		(IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0) |
+		(IS_ENABLED(CONFIG_PAGE_REPORTING) ? UK_IMG_FLAG_PAGE_REPORTING : 0) |
+		(UK_BASE_ALIGN < THREAD_SIZE ? UK_IMG_FLAG_REL_STACK : 0),
 		THREAD_SIZE,
 	}
 };
@@ -51,7 +64,7 @@ static void stack_header(struct task_struct *p)
 {
 	unsigned long *base = task_stack_page(p);
 
-	BUG_ON(!IS_ALIGNED((unsigned long)base, THREAD_SIZE));
+	BUG_ON(!IS_ALIGNED((unsigned long)base - uk_phys_base, THREAD_SIZE));
 	/* Word zero belongs to STACK_END_MAGIC. */
 	base[1] = (unsigned long)p;
 	base[2] = UK_CANARY;
@@ -67,8 +80,14 @@ void uk_prepare_stack(struct task_struct *p)
 	stack_header(p);
 	memset(base + 4, 0xa5, (char *)sp - (char *)(base + 4));
 	*--sp = (unsigned long)ret_from_fork_asm;
+#ifdef __aarch64__
+	/* switch-arm64.S restores d8-d15 and x19-x30, with LR last. */
+	sp -= 19;
+	memset(sp, 0, 19 * sizeof(*sp));
+#else
 	sp -= 6;
 	memset(sp, 0, 6 * sizeof(*sp));
+#endif
 	p->thread.sp = (unsigned long)sp;
 }
 
@@ -92,6 +111,46 @@ static inline s64 host(u32 kind, u64 a0, u64 a1)
 {
 	return host3(kind, a0, a1, 0);
 }
+
+#ifdef CONFIG_PAGE_REPORTING
+/* The allocator keeps the blocks isolated only until this yield returns. */
+static int uk_report_free(struct page_reporting_dev_info *dev,
+			  struct scatterlist *sgl, unsigned int nents)
+{
+	struct uk_free_range vec[UK_REPORT_MAX];
+	struct scatterlist *sg;
+	unsigned int i;
+
+	if (!nents || nents > ARRAY_SIZE(vec))
+		return -EINVAL;
+	for_each_sg(sgl, sg, nents, i) {
+		vec[i].gpa = page_to_phys(sg_page(sg)) + sg->offset;
+		vec[i].bytes = sg->length;
+		if (!IS_ALIGNED(vec[i].gpa | vec[i].bytes, boot.host_page_size))
+			return -EINVAL;
+	}
+	return host(UK_YIELD_REPORT_FREE,
+		    uk_ptr_to_gpa(vec, nents * sizeof(*vec)), nents);
+}
+
+static struct page_reporting_dev_info uk_reporter = {
+	.report = uk_report_free,
+	.capacity = UK_REPORT_MAX,
+};
+
+static int __init uk_report_init(void)
+{
+	if (!(boot.flags & UK_BOOT_FLAG_PAGE_REPORTING))
+		return 0;
+	if (!is_power_of_2(boot.host_page_size) ||
+	    boot.host_page_size < PAGE_SIZE || boot.host_page_size > THREAD_SIZE ||
+	    !IS_ALIGNED(uk_phys_base, boot.host_page_size))
+		return -EINVAL;
+	uk_reporter.order = get_order(boot.host_page_size);
+	return page_reporting_register(&uk_reporter);
+}
+late_initcall(uk_report_init);
+#endif
 
 #ifdef CONFIG_SMP
 static long uk_host_device_cpu0(void *arg)
@@ -164,7 +223,7 @@ void __init __noreturn uk_start(const struct uk_boot_info *info)
 #else
 	    boot.nr_cpus != 1 ||
 #endif
-	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, THREAD_SIZE))
+	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, UK_BASE_ALIGN))
 		wasm_halt(1);
 
 	reg.host_irqs_gpa = uk_ptr_to_gpa(&wasm_host_irqs, sizeof(wasm_host_irqs));

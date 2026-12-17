@@ -42,10 +42,16 @@ extern struct uk_cpu_irq_state uk_cpu_irqs[];
 
 static __always_inline unsigned int uk_raw_cpu(void)
 {
+	extern unsigned long uk_phys_base;
 	unsigned long sp;
 
+#ifdef __aarch64__
+	__asm__ volatile("mov %0, sp" : "=r"(sp));
+#else
 	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
-	return *(unsigned int *)((sp & ~((1UL << 16) - 1UL)) + 24);
+#endif
+	sp = uk_phys_base + ((sp - uk_phys_base) & ~((1UL << 16) - 1UL));
+	return *(unsigned int *)(sp + 24);
 }
 
 #define arch_local_save_flags arch_local_save_flags

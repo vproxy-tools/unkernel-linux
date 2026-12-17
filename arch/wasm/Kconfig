@@ -56,7 +56,9 @@ config MMU
 
 # KW_NATIVE also selects the compiler target before Kconfig runs.
 config KW_NATIVE
-	def_bool "$(KW_NATIVE)" = "x86_64"
+	select XXHASH
+	imply PAGE_REPORTING
+	def_bool "$(KW_NATIVE)" = "x86_64" || "$(KW_NATIVE)" = "aarch64"
 
 # One instance of the kernel module per CPU, each on its own host thread
 # (a worker), all on one shared memory (KW_SHARED_MEMORY in the arch

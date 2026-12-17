@@ -4,7 +4,7 @@ extra-y += vmlinux.lds
 
 obj-y += cpu.o
 ifeq ($(CONFIG_KW_NATIVE),y)
-obj-y += native.o native_devices.o switch.o
+obj-y += native.o native_devices.o $(if $(filter aarch64,$(KW_NATIVE)),switch-arm64.o,switch.o)
 CFLAGS_native.o += -I$(KW_INCLUDE)
 CFLAGS_native_devices.o += -I$(KW_INCLUDE)
 else

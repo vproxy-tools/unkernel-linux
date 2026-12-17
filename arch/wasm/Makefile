@@ -6,7 +6,11 @@ KBUILD_DEFCONFIG := kw_defconfig
 UTS_MACHINE := aarch64
 
 KCFLAGS += -nostdlib -fno-builtin
-ifeq ($(KW_NATIVE),x86_64)
+ifneq ($(filter x86_64 aarch64,$(KW_NATIVE)),)
+ifeq ($(KW_NATIVE),aarch64)
+# The same ELF runs under Darwin, where x18 belongs to the platform.
+KCFLAGS += -ffixed-x18 -mno-outline-atomics
+endif
 KCFLAGS += -fPIE -mno-red-zone
 KAFLAGS += -fPIE -mno-red-zone
 LDFLAGS_vmlinux += -pie --no-dynamic-linker -Bsymbolic --no-undefined -z notext

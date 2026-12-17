@@ -15,10 +15,16 @@ struct task_struct;
 #ifdef CONFIG_SMP
 static __always_inline struct task_struct *get_current(void)
 {
+	extern unsigned long uk_phys_base;
 	unsigned long sp;
 
+#ifdef __aarch64__
+	__asm__ volatile("mov %0, sp" : "=r"(sp));
+#else
 	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
-	return *(struct task_struct **)((sp & ~(THREAD_SIZE - 1UL)) + 8);
+#endif
+	sp = uk_phys_base + ((sp - uk_phys_base) & ~(THREAD_SIZE - 1UL));
+	return *(struct task_struct **)(sp + 8);
 }
 #else
 extern struct task_struct *uk_boot_cpu;

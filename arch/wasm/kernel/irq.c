@@ -316,7 +316,9 @@ void kw_cpu_relax(void)
 	unsigned int pending = kw_irq_pending();
 
 	if (likely(!pending)) {
-#ifdef CONFIG_KW_NATIVE
+#if defined(CONFIG_KW_NATIVE) && defined(__aarch64__)
+		__asm__ volatile("yield" ::: "memory");
+#elif defined(CONFIG_KW_NATIVE)
 		__asm__ volatile("pause" ::: "memory");
 #endif
 		return;

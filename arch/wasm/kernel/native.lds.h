@@ -33,7 +33,7 @@ SECTIONS
 	__init_begin = .;
 	INIT_TEXT_SECTION(PAGE_SIZE)
 
-	. = ALIGN(PAGE_SIZE);
+	. = ALIGN(CONSTANT(MAXPAGESIZE));
 	.note.unkernel : { KEEP(*(.note.unkernel)) } :ro :note
 	.rela.dyn : { *(.rela.dyn) } :ro
 	.dynsym : { *(.dynsym) }
@@ -44,7 +44,7 @@ SECTIONS
 #define RO_AFTER_INIT_DATA
 	RO_DATA(PAGE_SIZE)
 	/* ro_after_init stays writable during boot. */
-	. = ALIGN(PAGE_SIZE);
+	. = ALIGN(CONSTANT(MAXPAGESIZE));
 	.dynamic : { *(.dynamic) } :rw :dynamic
 	.got : { *(.got .got.*) } :rw
 	.data..ro_after_init : {
