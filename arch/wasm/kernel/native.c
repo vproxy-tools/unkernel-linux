@@ -39,6 +39,7 @@ static const struct {
 #else
 		UK_ARCH_X86_64,
 #endif
+		(IS_ENABLED(CONFIG_INET) ? UK_IMG_FLAG_HOST_SOCKET : 0) |
 		(IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0) |
 		(IS_ENABLED(CONFIG_PAGE_REPORTING) ? UK_IMG_FLAG_PAGE_REPORTING : 0) |
 		(UK_BASE_ALIGN < THREAD_SIZE ? UK_IMG_FLAG_REL_STACK : 0),
@@ -105,6 +106,20 @@ static s64 host3(u32 kind, u64 a0, u64 a1, u64 a2)
 	struct uk_yield_req req = { .kind = kind, .basic = { a0, a1, a2 } };
 
 	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), &req);
+}
+
+bool uk_host_socket_enabled(void)
+{
+	return IS_ENABLED(CONFIG_INET) && (boot.flags & UK_BOOT_FLAG_HOST_SOCKET);
+}
+
+s64 uk_host_socket(struct uk_host_socket_req *req)
+{
+	if (!uk_host_socket_enabled())
+		return -EOPNOTSUPP;
+	req->size = sizeof(*req);
+	return host3(UK_YIELD_HOST_SOCKET, uk_ptr_to_gpa(req, sizeof(*req)),
+		     sizeof(*req), 0);
 }
 
 static inline s64 host(u32 kind, u64 a0, u64 a1)

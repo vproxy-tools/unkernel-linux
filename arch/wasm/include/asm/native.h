@@ -8,6 +8,9 @@
 
 struct task_struct;
 struct uk_yield_req;
+struct uk_host_socket_req;
+bool uk_host_socket_enabled(void);
+s64 uk_host_socket(struct uk_host_socket_req *req);
 void uk_prepare_stack(struct task_struct *task);
 void uk_check_stack(struct task_struct *task);
 s64 uk_host_device(struct uk_yield_req *req);
