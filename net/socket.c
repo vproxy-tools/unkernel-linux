@@ -99,6 +99,7 @@
 #include <net/cls_cgroup.h>
 
 #include <net/sock.h>
+#include "kwsock.h"
 #include <linux/netfilter.h>
 
 #include <linux/if_tun.h>
@@ -1587,23 +1588,8 @@ call_kill:
 }
 EXPORT_SYMBOL(sock_wake_async);
 
-/**
- *	__sock_create - creates a socket
- *	@net: net namespace
- *	@family: protocol family (AF_INET, ...)
- *	@type: communication type (SOCK_STREAM, ...)
- *	@protocol: protocol (0, ...)
- *	@res: new socket
- *	@kern: boolean for kernel space sockets
- *
- *	Creates a new socket and assigns it to @res, passing through LSM.
- *	Returns 0 or an error. On failure @res is set to %NULL. @kern must
- *	be set to true if the socket resides in kernel space.
- *	This function internally uses GFP_KERNEL.
- */
-
-int __sock_create(struct net *net, int family, int type, int protocol,
-			 struct socket **res, int kern)
+static int sock_create_backend(struct net *net, int family, int type, int protocol,
+			       struct socket **res, int kern, bool host)
 {
 	int err;
 	struct socket *sock;
@@ -1673,7 +1659,12 @@ int __sock_create(struct net *net, int family, int type, int protocol,
 	/* Now protected by module ref count */
 	rcu_read_unlock();
 
-	err = pf->create(net, sock, protocol, kern);
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
+	if (host)
+		err = kwsock_create(net, sock, family, protocol);
+	else
+#endif
+		err = pf->create(net, sock, protocol, kern);
 	if (err < 0) {
 		/* ->create should release the allocated sock->sk object on error
 		 * and make sure sock->sk is set to NULL to avoid use-after-free
@@ -1716,6 +1707,27 @@ out_release:
 	rcu_read_unlock();
 	goto out_sock_release;
 }
+
+/**
+ *	__sock_create - creates a socket
+ *	@net: net namespace
+ *	@family: protocol family (AF_INET, ...)
+ *	@type: communication type (SOCK_STREAM, ...)
+ *	@protocol: protocol (0, ...)
+ *	@res: new socket
+ *	@kern: boolean for kernel space sockets
+ *
+ *	Creates a new socket and assigns it to @res, passing through LSM.
+ *	Returns 0 or an error. On failure @res is set to %NULL. @kern must
+ *	be set to true if the socket resides in kernel space.
+ *	This function internally uses GFP_KERNEL.
+ */
+
+int __sock_create(struct net *net, int family, int type, int protocol,
+		  struct socket **res, int kern)
+{
+	return sock_create_backend(net, family, type, protocol, res, kern, false);
+}
 EXPORT_SYMBOL(__sock_create);
 
 /**
@@ -1755,6 +1767,7 @@ EXPORT_SYMBOL(sock_create_kern);
 
 static struct socket *__sys_socket_create(int family, int type, int protocol)
 {
+	struct net *net = current->nsproxy->net_ns;
 	struct socket *sock;
 	int retval;
 
@@ -1768,7 +1781,8 @@ static struct socket *__sys_socket_create(int family, int type, int protocol)
 		return ERR_PTR(-EINVAL);
 	type &= SOCK_TYPE_MASK;
 
-	retval = sock_create(family, type, protocol, &sock);
+	retval = sock_create_backend(net, family, type, protocol, &sock, 0,
+				     kwsock_selected(net, family, type, protocol));
 	if (retval < 0)
 		return ERR_PTR(retval);
 
@@ -2480,6 +2494,11 @@ int do_sock_getsockopt(struct socket *sock, bool compat, int level,
 		copy_from_sockptr(&max_optlen, optlen, sizeof(int));
 
 	ops = READ_ONCE(sock->ops);
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
+	if (kwsock_is_host(ops)) {
+		err = kwsock_getsockopt(sock, level, optname, optval, optlen);
+	} else
+#endif
 	if (level == SOL_SOCKET) {
 		err = sk_getsockopt(sock->sk, level, optname, optval, optlen);
 	} else if (ops->getsockopt_iter) {

@@ -593,6 +593,9 @@ SYSCALL_DEFINE2(setns, int, fd, int, flags)
 	if (err)
 		goto out;
 
+#ifdef CONFIG_KW_NATIVE
+	nsset.netns_fd = ns && flags == CLONE_NEWNET;
+#endif
 	if (proc_ns_file(fd_file(f)))
 		err = validate_ns(&nsset, ns);
 	else

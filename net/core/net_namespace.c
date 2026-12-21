@@ -26,6 +26,9 @@
 #include <net/sock.h>
 #include <net/netlink.h>
 #include <net/net_namespace.h>
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
+#include "../kwsock.h"
+#endif
 #include <net/netns/generic.h>
 
 /*
@@ -1538,8 +1541,14 @@ static int netns_install(struct nsset *nsset, struct ns_common *ns)
 	struct nsproxy *nsproxy = nsset->nsproxy;
 	struct net *net = to_net_ns(ns);
 
-	if (!ns_capable(net->user_ns, CAP_SYS_ADMIN) ||
-	    !ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN))
+	bool accessible = false;
+
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
+	/* Only an open nsfs network fd opts in. Never relax pidfd setns. */
+	accessible = nsset->netns_fd && !kwsock_available();
+#endif
+	if (!accessible && (!ns_capable(net->user_ns, CAP_SYS_ADMIN) ||
+			    !ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN)))
 		return -EPERM;
 
 	put_net(nsproxy->net_ns);

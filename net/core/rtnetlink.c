@@ -53,6 +53,9 @@
 #include <net/fib_rules.h>
 #include <net/rtnetlink.h>
 #include <net/net_namespace.h>
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
+#include "../kwsock.h"
+#endif
 #include <net/netdev_lock.h>
 #include <net/devlink.h>
 #if IS_ENABLED(CONFIG_IPV6)
@@ -3994,6 +3997,18 @@ static int rtnl_newlink_create(struct sk_buff *skb, struct ifinfomsg *ifm,
 			goto out_unregister;
 	}
 
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
+	/* Moving an existing link also emits NETDEV_REGISTER. Only creation
+	 * here can permanently select the backend in the destination net.
+	 */
+	if (!net_eq(tgt_net, &init_net) && !strcmp(ops->kind, "dummy") &&
+	    !strcmp(dev->name, "host_syscall0")) {
+		err = kwsock_available();
+		if (err)
+			goto out_unregister;
+		WRITE_ONCE(tgt_net->kw_host_socket, true);
+	}
+#endif
 out:
 	return err;
 out_unregister:

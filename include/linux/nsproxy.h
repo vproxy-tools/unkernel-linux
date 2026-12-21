@@ -52,6 +52,9 @@ extern struct nsproxy init_nsproxy;
  * used and tested.
  */
 struct nsset {
+#ifdef CONFIG_KW_NATIVE
+	bool netns_fd;
+#endif
 	unsigned flags;
 	struct nsproxy *nsproxy;
 	struct fs_struct *fs;

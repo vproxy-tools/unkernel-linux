@@ -15,6 +15,10 @@ obj-$(CONFIG_LLC)		+= llc/
 obj-y				+= ethernet/ 802/ sched/ netlink/ bpf/ ethtool/
 obj-$(CONFIG_NETFILTER)		+= netfilter/
 obj-$(CONFIG_INET)		+= ipv4/
+ifeq ($(CONFIG_KW_NATIVE),y)
+obj-$(CONFIG_INET)		+= kwsock.o
+CFLAGS_kwsock.o			+= -I$(KW_INCLUDE)
+endif
 obj-$(CONFIG_TLS)		+= tls/
 obj-$(CONFIG_XFRM)		+= xfrm/
 obj-$(CONFIG_UNIX)		+= unix/

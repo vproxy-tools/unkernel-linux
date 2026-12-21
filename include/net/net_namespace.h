@@ -60,6 +60,9 @@ struct bpf_prog;
 #define NETDEV_HASHENTRIES (1 << NETDEV_HASHBITS)
 
 struct net {
+#ifdef CONFIG_KW_NATIVE
+	bool kw_host_socket;	/* latched on successful dummy creation */
+#endif
 	/* First cache line can be often dirtied.
 	 * Do not place here read-mostly fields.
 	 */
