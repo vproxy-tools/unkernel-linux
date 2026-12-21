@@ -2452,6 +2452,13 @@ extern struct kobject *fs_kobj;
 struct audit_names;
 
 struct __filename_head {
+#ifdef CONFIG_KW_NATIVE
+	struct file		*kw_start; /* original dirfd across path retries */
+	struct file		*kw_dir;
+	struct path		kw_root;
+	char			*kw_path;
+	bool			kw_active, kw_links;
+#endif
 	const char		*name;	/* pointer to actual string */
 	int			refcnt;
 	struct audit_names	*aname;

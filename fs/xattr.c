@@ -27,6 +27,7 @@
 #include <linux/uaccess.h>
 
 #include "internal.h"
+#include "kwfile.h"
 
 struct sx_key {
 	const struct list_head *parent;
@@ -728,10 +729,14 @@ static int path_setxattrat(int dfd, const char __user *pathname,
 		CLASS(fd, f)(dfd);
 		if (fd_empty(f))
 			error = -EBADF;
+		else if (kwfile_is_host(fd_file(f)))
+			error = -EOPNOTSUPP;
 		else
 			error = file_setxattr(fd_file(f), &ctx);
 	} else {
-		error = filename_setxattr(dfd, filename, lookup_flags, &ctx);
+		error = kwfile_reject(dfd, filename);
+		if (!error)
+			error = filename_setxattr(dfd, filename, lookup_flags, &ctx);
 	}
 	kvfree(ctx.kvalue);
 	return error;
@@ -864,10 +869,18 @@ static ssize_t path_getxattrat(int dfd, const char __user *pathname,
 		return error;
 
 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
+	if (filename || dfd == AT_FDCWD) {
+		int rc = kwfile_reject(dfd, filename);
+
+		if (rc)
+			return rc;
+	}
 	if (!filename && dfd >= 0) {
 		CLASS(fd, f)(dfd);
 		if (fd_empty(f))
 			return -EBADF;
+		if (kwfile_is_host(fd_file(f)))
+			return -EOPNOTSUPP;
 		return file_getxattr(fd_file(f), &ctx);
 	} else {
 		int lookup_flags = 0;
@@ -990,10 +1003,18 @@ static ssize_t path_listxattrat(int dfd, const char __user *pathname,
 		return -EINVAL;
 
 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
+	if (filename || dfd == AT_FDCWD) {
+		int rc = kwfile_reject(dfd, filename);
+
+		if (rc)
+			return rc;
+	}
 	if (!filename) {
 		CLASS(fd, f)(dfd);
 		if (fd_empty(f))
 			return -EBADF;
+		if (kwfile_is_host(fd_file(f)))
+			return -EOPNOTSUPP;
 		return file_listxattr(fd_file(f), list, size);
 	}
 
@@ -1087,10 +1108,18 @@ static int path_removexattrat(int dfd, const char __user *pathname,
 		return error;
 
 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
+	if (filename || dfd == AT_FDCWD) {
+		int rc = kwfile_reject(dfd, filename);
+
+		if (rc)
+			return rc;
+	}
 	if (!filename) {
 		CLASS(fd, f)(dfd);
 		if (fd_empty(f))
 			return -EBADF;
+		if (kwfile_is_host(fd_file(f)))
+			return -EOPNOTSUPP;
 		return file_removexattr(fd_file(f), &kname);
 	}
 	lookup_flags = (at_flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW;

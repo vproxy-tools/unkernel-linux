@@ -22,6 +22,7 @@
 #include <linux/fs.h>
 #include <linux/filelock.h>
 #include "internal.h"
+#include "kwfile.h"
 
 #include <linux/uaccess.h>
 #include <asm/unistd.h>
@@ -488,6 +489,8 @@ static ssize_t new_sync_read(struct file *filp, char __user *buf, size_t len, lo
 
 	init_sync_kiocb(&kiocb, filp);
 	kiocb.ki_pos = (ppos ? *ppos : 0);
+	if (kwfile_is_host(filp) && ppos == &filp->f_pos)
+		kiocb.private = filp;
 	iov_iter_ubuf(&iter, ITER_DEST, buf, len);
 
 	ret = filp->f_op->read_iter(&kiocb, &iter);
@@ -590,6 +593,8 @@ static ssize_t new_sync_write(struct file *filp, const char __user *buf, size_t 
 
 	init_sync_kiocb(&kiocb, filp);
 	kiocb.ki_pos = (ppos ? *ppos : 0);
+	if (kwfile_is_host(filp) && ppos == &filp->f_pos)
+		kiocb.private = filp;
 	iov_iter_ubuf(&iter, ITER_SOURCE, (void __user *)buf, len);
 
 	ret = filp->f_op->write_iter(&kiocb, &iter);
@@ -696,10 +701,18 @@ ssize_t vfs_write(struct file *file, const char __user *buf, size_t count, loff_
 	return ret;
 }
 
-/* file_ppos returns &file->f_pos or NULL if file is stream */
-static inline loff_t *file_ppos(struct file *file)
+/* Preserve the source of a shared offset for kwfile. Its synchronous
+ * iterators need to distinguish append from positional append even if
+ * both start at the same numeric offset. Other files keep a local copy.
+ */
+static inline loff_t *file_ppos(struct file *file, loff_t *pos)
 {
-	return file->f_mode & FMODE_STREAM ? NULL : &file->f_pos;
+	if (file->f_mode & FMODE_STREAM)
+		return NULL;
+	if (kwfile_is_host(file))
+		return &file->f_pos;
+	*pos = file->f_pos;
+	return pos;
 }
 
 ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
@@ -708,13 +721,10 @@ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
 	ssize_t ret = -EBADF;
 
 	if (!fd_empty(f)) {
-		loff_t pos, *ppos = file_ppos(fd_file(f));
-		if (ppos) {
-			pos = *ppos;
-			ppos = &pos;
-		}
+		loff_t pos, *ppos = file_ppos(fd_file(f), &pos);
+
 		ret = vfs_read(fd_file(f), buf, count, ppos);
-		if (ret >= 0 && ppos)
+		if (ret >= 0 && ppos == &pos)
 			fd_file(f)->f_pos = pos;
 	}
 	return ret;
@@ -731,13 +741,10 @@ ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
 	ssize_t ret = -EBADF;
 
 	if (!fd_empty(f)) {
-		loff_t pos, *ppos = file_ppos(fd_file(f));
-		if (ppos) {
-			pos = *ppos;
-			ppos = &pos;
-		}
+		loff_t pos, *ppos = file_ppos(fd_file(f), &pos);
+
 		ret = vfs_write(fd_file(f), buf, count, ppos);
-		if (ret >= 0 && ppos)
+		if (ret >= 0 && ppos == &pos)
 			fd_file(f)->f_pos = pos;
 	}
 
@@ -821,6 +828,8 @@ static ssize_t do_iter_readv_writev(struct file *filp, struct iov_iter *iter,
 	if (ret)
 		return ret;
 	kiocb.ki_pos = (ppos ? *ppos : 0);
+	if (kwfile_is_host(filp) && ppos == &filp->f_pos)
+		kiocb.private = filp;
 
 	if (type == READ)
 		ret = filp->f_op->read_iter(&kiocb, iter);
@@ -1073,13 +1082,10 @@ static ssize_t do_readv(unsigned long fd, const struct iovec __user *vec,
 	ssize_t ret = -EBADF;
 
 	if (!fd_empty(f)) {
-		loff_t pos, *ppos = file_ppos(fd_file(f));
-		if (ppos) {
-			pos = *ppos;
-			ppos = &pos;
-		}
+		loff_t pos, *ppos = file_ppos(fd_file(f), &pos);
+
 		ret = vfs_readv(fd_file(f), vec, vlen, ppos, flags);
-		if (ret >= 0 && ppos)
+		if (ret >= 0 && ppos == &pos)
 			fd_file(f)->f_pos = pos;
 	}
 
@@ -1096,13 +1102,10 @@ static ssize_t do_writev(unsigned long fd, const struct iovec __user *vec,
 	ssize_t ret = -EBADF;
 
 	if (!fd_empty(f)) {
-		loff_t pos, *ppos = file_ppos(fd_file(f));
-		if (ppos) {
-			pos = *ppos;
-			ppos = &pos;
-		}
+		loff_t pos, *ppos = file_ppos(fd_file(f), &pos);
+
 		ret = vfs_writev(fd_file(f), vec, vlen, ppos, flags);
-		if (ret >= 0 && ppos)
+		if (ret >= 0 && ppos == &pos)
 			fd_file(f)->f_pos = pos;
 	}
 
@@ -1562,6 +1565,10 @@ ssize_t vfs_copy_file_range(struct file *file_in, loff_t pos_in,
 
 	if (flags & ~COPY_FILE_SPLICE)
 		return -EINVAL;
+	if (kwfile_is_host(file_in) != kwfile_is_host(file_out))
+		return -EXDEV;
+	if (kwfile_is_host(file_in))
+		return -EOPNOTSUPP;
 
 	ret = generic_copy_file_checks(file_in, pos_in, file_out, pos_out, &len,
 				       flags);

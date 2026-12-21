@@ -10,6 +10,7 @@
 #include <linux/uaccess.h>
 #include <linux/compat.h>
 #include "internal.h"
+#include "kwfile.h"
 
 static int flags_by_mnt(int mnt_flags)
 {
@@ -100,6 +101,10 @@ int user_statfs(const char __user *pathname, struct kstatfs *st)
 	int error;
 	unsigned int lookup_flags = LOOKUP_FOLLOW|LOOKUP_AUTOMOUNT;
 	CLASS(filename, name)(pathname);
+	error = kwfile_reject(AT_FDCWD, name);
+	if (error)
+		return error;
+
 retry:
 	error = filename_lookup(AT_FDCWD, name, lookup_flags, &path, NULL);
 	if (!error) {
@@ -119,6 +124,8 @@ int fd_statfs(int fd, struct kstatfs *st)
 
 	if (fd_empty(f))
 		return -EBADF;
+	if (kwfile_is_host(fd_file(f)))
+		return -EOPNOTSUPP;
 	return vfs_statfs(&fd_file(f)->f_path, st);
 }
 

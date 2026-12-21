@@ -26,6 +26,7 @@
 #include <trace/events/timestamp.h>
 
 #include "internal.h"
+#include "kwfile.h"
 #include "mount.h"
 
 /**
@@ -282,6 +283,10 @@ int vfs_fstat(int fd, struct kstat *stat)
 	CLASS(fd_raw, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
+#ifdef CONFIG_KW_NATIVE
+	if (kwfile_is_host(fd_file(f)))
+		return kwfile_stat(NULL, fd_file(f), 0, stat);
+#endif
 	return vfs_getattr(&fd_file(f)->f_path, stat, STATX_BASIC_STATS, 0);
 }
 
@@ -324,6 +329,10 @@ static int vfs_statx_fd(int fd, int flags, struct kstat *stat,
 	CLASS(fd_raw, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
+#ifdef CONFIG_KW_NATIVE
+	if (kwfile_is_host(fd_file(f)))
+		return kwfile_stat(NULL, fd_file(f), flags, stat);
+#endif
 	return vfs_statx_path(&fd_file(f)->f_path, flags, stat, request_mask);
 }
 
@@ -353,8 +362,21 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
 		      AT_STATX_SYNC_TYPE))
 		return -EINVAL;
 
+#ifdef CONFIG_KW_NATIVE
+	error = kwfile_route(dfd, filename, false);
+	if (error)
+		return error < 0 ? error : kwfile_stat(filename, NULL, flags, stat);
+#endif
 retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		error = kwfile_stat(filename, NULL, flags, stat);
+		if (kwfile_retry(filename, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (error)
 		return error;
 	error = vfs_statx_path(&path, flags, stat, request_mask);
@@ -373,6 +395,10 @@ int vfs_fstatat(int dfd, const char __user *filename,
 
 	if (!name && dfd >= 0)
 		return vfs_fstat(dfd, stat);
+#ifdef CONFIG_KW_NATIVE
+	if (!name && dfd == AT_FDCWD)
+		return vfs_statx(dfd, name = getname_kernel("."), flags, stat, STATX_BASIC_STATS);
+#endif
 
 	return vfs_statx(dfd, name, flags | AT_NO_AUTOMOUNT,
 			 stat, STATX_BASIC_STATS);
@@ -571,8 +597,22 @@ static int do_readlinkat(int dfd, const char __user *pathname,
 		return -EINVAL;
 
 	CLASS(filename_flags, name)(pathname, LOOKUP_EMPTY);
+#ifdef CONFIG_KW_NATIVE
+	error = kwfile_route(dfd, name, false);
+	if (error)
+		return error < 0 ? error : kwfile_readlink(name, buf, bufsiz);
+#endif
+
 retry:
 	error = filename_lookup(dfd, name, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		error = kwfile_readlink(name, buf, bufsiz);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (unlikely(error))
 		return error;
 

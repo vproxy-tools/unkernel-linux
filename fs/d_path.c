@@ -8,6 +8,8 @@
 #include <linux/prefetch.h>
 #include "mount.h"
 #include "internal.h"
+#include "kwfile.h"
+#include <linux/file.h>
 
 struct prepend_buffer {
 	char *buf;
@@ -381,7 +383,7 @@ char *dentry_path(const struct dentry *dentry, char *buf, int buflen)
 	return __dentry_path(dentry, &b);
 }
 
-static void get_fs_root_and_pwd_rcu(struct fs_struct *fs, struct path *root,
+static void __maybe_unused get_fs_root_and_pwd_rcu(struct fs_struct *fs, struct path *root,
 				    struct path *pwd)
 {
 	unsigned seq;
@@ -415,13 +417,27 @@ SYSCALL_DEFINE2(getcwd, char __user *, buf, unsigned long, size)
 {
 	int error;
 	struct path pwd, root;
-	char *page = __getname();
+	char *page;
+
+#ifdef CONFIG_KW_NATIVE
+	struct file *dir __free(fput) = NULL;
+#endif
+	page = __getname();
 
 	if (!page)
 		return -ENOMEM;
 
 	rcu_read_lock();
+#ifdef CONFIG_KW_NATIVE
+	read_seqlock_excl(&current->fs->seq);
+	root = current->fs->root;
+	pwd = current->fs->pwd;
+	if (current->fs->kw_pwd)
+		dir = get_file(current->fs->kw_pwd);
+	read_sequnlock_excl(&current->fs->seq);
+#else
 	get_fs_root_and_pwd_rcu(current->fs, &root, &pwd);
+#endif
 
 	if (unlikely(d_unlinked(pwd.dentry))) {
 		rcu_read_unlock();
@@ -438,6 +454,10 @@ SYSCALL_DEFINE2(getcwd, char __user *, buf, unsigned long, size)
 		len = PATH_MAX - b.len;
 		if (unlikely(len > PATH_MAX))
 			error = -ENAMETOOLONG;
+#ifdef CONFIG_KW_NATIVE
+		else if (dir)
+			error = kwfile_getcwd(buf, size, dir, b.buf);
+#endif
 		else if (unlikely(len > size))
 			error = -ERANGE;
 		else if (copy_to_user(buf, b.buf, len))

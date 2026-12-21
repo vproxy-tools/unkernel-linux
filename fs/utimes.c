@@ -9,6 +9,7 @@
 #include <asm/unistd.h>
 #include <linux/filelock.h>
 #include "internal.h"
+#include "kwfile.h"
 
 static bool nsec_valid(long nsec)
 {
@@ -92,6 +93,10 @@ static int do_utimes_path(int dfd, const char __user *filename,
 		lookup_flags |= LOOKUP_FOLLOW;
 
 	CLASS(filename_uflags, name)(filename, flags);
+	error = kwfile_reject(dfd, name);
+	if (error)
+		return error;
+
 retry:
 	error = filename_lookup(dfd, name, lookup_flags, &path, NULL);
 	if (error)
@@ -113,6 +118,8 @@ static int do_utimes_fd(int fd, struct timespec64 *times, int flags)
 	CLASS(fd, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
+	if (kwfile_is_host(fd_file(f)))
+		return -EOPNOTSUPP;
 	return vfs_utimes(&fd_file(f)->f_path, times);
 }
 

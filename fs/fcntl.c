@@ -33,6 +33,7 @@
 #include <linux/uaccess.h>
 
 #include "internal.h"
+#include "kwfile.h"
 
 #define SETFL_MASK (O_APPEND | O_NONBLOCK | O_NDELAY | O_DIRECT | O_NOATIME)
 
@@ -452,6 +453,20 @@ static long do_fcntl(int fd, unsigned int cmd, unsigned long arg,
 	int argi = (int)arg;
 	struct flock flock;
 	long err = -EINVAL;
+
+	if (kwfile_is_host(filp)) {
+		switch (cmd) {
+		case F_GETLK:
+		case F_SETLK:
+		case F_SETLKW:
+		case F_OFD_GETLK:
+		case F_OFD_SETLK:
+		case F_OFD_SETLKW:
+		case F_GETLEASE:
+		case F_SETLEASE:
+			return -EOPNOTSUPP;
+		}
+	}
 
 	switch (cmd) {
 	case F_CREATED_QUERY:

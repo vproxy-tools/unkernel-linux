@@ -35,6 +35,7 @@
 #include <linux/filelock.h>
 
 #include "internal.h"
+#include "kwfile.h"
 
 int do_truncate(struct mnt_idmap *idmap, struct dentry *dentry,
 		loff_t length, unsigned int time_attrs, struct file *filp)
@@ -136,8 +137,22 @@ int ksys_truncate(const char __user *pathname, loff_t length)
 		return -EINVAL;
 
 	CLASS(filename, name)(pathname);
+#ifdef CONFIG_KW_NATIVE
+	error = kwfile_route(AT_FDCWD, name, false);
+	if (error)
+		return error < 0 ? error : kwfile_truncate(name, NULL, length);
+#endif
+
 retry:
 	error = filename_lookup(AT_FDCWD, name, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		error = kwfile_truncate(name, NULL, length);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (!error) {
 		error = vfs_truncate(&path, length);
 		path_put(&path);
@@ -166,6 +181,13 @@ int do_ftruncate(struct file *file, loff_t length, unsigned int flags)
 	struct dentry *dentry = file->f_path.dentry;
 	struct inode *inode = dentry->d_inode;
 	int error;
+
+#ifdef CONFIG_KW_NATIVE
+	if (kwfile_is_host(file)) {
+		error = security_file_truncate(file);
+		return error ?: kwfile_truncate(NULL, file, length);
+	}
+#endif
 
 	if (!S_ISREG(inode->i_mode) || !(file->f_mode & FMODE_WRITE))
 		return -EINVAL;
@@ -484,8 +506,24 @@ static int do_faccessat(int dfd, const char __user *filename, int mode, int flag
 	}
 
 	CLASS(filename_uflags, name)(filename, flags);
+#ifdef CONFIG_KW_NATIVE
+	res = kwfile_route(dfd, name, false);
+	if (res) {
+		if (res > 0)
+			res = kwfile_access(name, mode, flags);
+		goto out;
+	}
+#endif
 retry:
 	res = filename_lookup(dfd, name, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (res == 1) {
+		res = kwfile_access(name, mode, flags);
+		if (kwfile_retry(name, res))
+			goto retry;
+		goto out;
+	}
+#endif
 	if (res)
 		goto out;
 
@@ -553,8 +591,21 @@ SYSCALL_DEFINE1(chdir, const char __user *, filename)
 	int error;
 	unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_DIRECTORY;
 	CLASS(filename, name)(filename);
+#ifdef CONFIG_KW_NATIVE
+	error = kwfile_route(AT_FDCWD, name, false);
+	if (error)
+		return error < 0 ? error : kwfile_chdir(name, NULL);
+#endif
 retry:
 	error = filename_lookup(AT_FDCWD, name, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		error = kwfile_chdir(name, NULL);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (!error) {
 		error = path_permission(&path, MAY_EXEC | MAY_CHDIR);
 		if (!error)
@@ -578,6 +629,10 @@ SYSCALL_DEFINE1(fchdir, unsigned int, fd)
 	CLASS(fd_raw, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
+#ifdef CONFIG_KW_NATIVE
+	if (kwfile_is_host(fd_file(f)))
+		return kwfile_chdir(NULL, fd_file(f));
+#endif
 
 	if (!d_can_lookup(fd_file(f)->f_path.dentry))
 		return -ENOTDIR;
@@ -700,6 +755,10 @@ out_mnt_unlock:
 int vfs_fchmod(struct file *file, umode_t mode)
 {
 	audit_file(file);
+#ifdef CONFIG_KW_NATIVE
+	if (kwfile_is_host(file))
+		return kwfile_chmod(NULL, file, mode, 0);
+#endif
 	return chmod_common(&file->f_path, mode);
 }
 
@@ -725,8 +784,22 @@ static int do_fchmodat(int dfd, const char __user *filename, umode_t mode,
 
 	lookup_flags = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW;
 	CLASS(filename_uflags, name)(filename, flags);
+#ifdef CONFIG_KW_NATIVE
+	error = kwfile_route(dfd, name, false);
+	if (error)
+		return error < 0 ? error : kwfile_chmod(name, NULL, mode, flags);
+#endif
+
 retry:
 	error = filename_lookup(dfd, name, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		error = kwfile_chmod(name, NULL, mode, flags);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (!error) {
 		error = chmod_common(&path, mode);
 		path_put(&path);
@@ -845,8 +918,22 @@ int do_fchownat(int dfd, const char __user *filename, uid_t user, gid_t group,
 
 	lookup_flags = (flag & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW;
 	CLASS(filename_uflags, name)(filename, flag);
+#ifdef CONFIG_KW_NATIVE
+	error = kwfile_route(dfd, name, false);
+	if (error)
+		return error < 0 ? error : kwfile_chown(name, NULL, user, group, flag);
+#endif
+
 retry:
 	error = filename_lookup(dfd, name, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		error = kwfile_chown(name, NULL, user, group, flag);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (!error) {
 		error = mnt_want_write(path.mnt);
 		if (!error) {
@@ -882,6 +969,11 @@ SYSCALL_DEFINE3(lchown, const char __user *, filename, uid_t, user, gid_t, group
 int vfs_fchown(struct file *file, uid_t user, gid_t group)
 {
 	int error;
+
+#ifdef CONFIG_KW_NATIVE
+	if (kwfile_is_host(file))
+		return kwfile_chown(NULL, file, user, group, 0);
+#endif
 
 	error = mnt_want_write_file(file);
 	if (error)
@@ -1414,7 +1506,11 @@ static int do_sys_openat2(int dfd, const char __user *filename,
 		return err;
 
 	CLASS(filename_flags, name)(filename, op.lookup_flags);
+#ifdef CONFIG_KW_NATIVE
+	return FD_ADD(how->flags, kwfile_openat(dfd, name, &op, how, false));
+#else
 	return FD_ADD(how->flags, do_file_open(dfd, name, &op));
+#endif
 }
 
 int do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)

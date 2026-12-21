@@ -17,6 +17,7 @@
 #include <linux/proc_fs.h>
 
 #include "../mount.h"
+#include "../kwfile.h"
 #include "internal.h"
 #include "fd.h"
 
@@ -180,6 +181,10 @@ static int proc_fd_link(struct dentry *dentry, struct path *path,
 
 	fd_file = fget_task(task, fd);
 	if (fd_file) {
+		if (kwfile_is_host(fd_file)) {
+			fput(fd_file);
+			return -EOPNOTSUPP;
+		}
 		*path = fd_file->f_path;
 		path_get(&fd_file->f_path);
 		ret = 0;

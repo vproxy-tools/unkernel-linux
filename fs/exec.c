@@ -77,6 +77,7 @@
 
 #include <trace/events/task.h>
 #include "internal.h"
+#include "kwfile.h"
 
 #include <trace/events/sched.h>
 
@@ -783,7 +784,15 @@ static struct file *do_open_execat(int fd, struct filename *name, int flags)
 	if (flags & AT_SYMLINK_NOFOLLOW)
 		open_exec_flags.lookup_flags &= ~LOOKUP_FOLLOW;
 
+#ifdef CONFIG_KW_NATIVE
+	struct open_how how = {
+		.flags = O_LARGEFILE | (flags & AT_SYMLINK_NOFOLLOW ? O_NOFOLLOW : 0),
+	};
+
+	file = kwfile_openat(fd, name, &open_exec_flags, &how, true);
+#else
 	file = do_file_open(fd, name, &open_exec_flags);
+#endif
 	if (IS_ERR(file))
 		return file;
 

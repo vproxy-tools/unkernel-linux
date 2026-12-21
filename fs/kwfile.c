@@ -1,0 +1,1749 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (C) 2026 unkernel contributors */
+
+#include <linux/anon_inodes.h>
+#include <linux/completion.h>
+#include <linux/ctype.h>
+#include <linux/file.h>
+#include <linux/fs_struct.h>
+#include <linux/fs_context.h>
+#include "mount.h"
+#include <linux/hashtable.h>
+#include <linux/init.h>
+#include <linux/interrupt.h>
+#include <linux/module.h>
+#include <linux/namei.h>
+#include <linux/pagemap.h>
+#include <linux/binfmts.h>
+#include <linux/reboot.h>
+#include <linux/refcount.h>
+#include <linux/rhashtable.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/uio.h>
+#include <linux/workqueue.h>
+#include <linux/xxhash.h>
+#include <asm/native.h>
+#include <uk_runtime_abi.h>
+#include "internal.h"
+#include "kwfile.h"
+
+/* Only the submitting task touches user memory. Delivery consumes the
+ * table reference, even when it runs before SUBMIT returns on another CPU.
+ */
+struct kwfile_wait {
+	struct hlist_node link;
+	refcount_t refs;
+	struct completion done;
+	void *io;	/* READ/WRITE/READDIR payload owned by this waiter */
+	struct uk_file_completion reply;
+	u64 id;
+	size_t capacity;
+	bool async_close;
+	u8 data[];
+};
+
+static DEFINE_SPINLOCK(kwfile_lock);
+static DEFINE_HASHTABLE(kwfile_pending, 6);
+static DECLARE_WAIT_QUEUE_HEAD(kwfile_space);
+static atomic64_t kwfile_epoch = ATOMIC64_INIT(0);
+static u64 kwfile_id;
+static int kwfile_status __ro_after_init = -EOPNOTSUPP;
+static bool kwfile_stopping;
+
+static struct uk_file_ring kwfile_ring __aligned(64);
+
+static void kwfile_put(struct kwfile_wait *w)
+{
+	if (refcount_dec_and_test(&w->refs)) {
+		kfree(w->io);
+		kfree(w);
+	}
+}
+
+static struct kwfile_wait *kwfile_take(u64 id)
+{
+	struct kwfile_wait *w;
+
+	spin_lock(&kwfile_lock);
+	hash_for_each_possible(kwfile_pending, w, link, id) {
+		if (w->id == id) {
+			hash_del(&w->link);
+			spin_unlock(&kwfile_lock);
+			return w;
+		}
+	}
+	spin_unlock(&kwfile_lock);
+	return NULL;
+}
+
+static void kwfile_wake_submitters(void)
+{
+	atomic64_inc(&kwfile_epoch);
+	wake_up_all(&kwfile_space);
+}
+
+static void kwfile_deliver(const struct uk_file_record *record)
+{
+	const struct uk_file_completion *r = &record->reply;
+	struct kwfile_wait *w = kwfile_take(r->request_id);
+
+	if (!w)
+		return;
+	if (r->data_len > sizeof(record->data) || r->data_len > w->capacity ||
+	    (r->data_len && (w->io || r->result < 0))) {
+		w->reply.result = -EIO;
+	} else {
+		w->reply = *r;
+		memcpy(w->data, record->data, r->data_len);
+	}
+	complete(&w->done);
+	kwfile_put(w);
+}
+
+/* One consumer, bounded batches. Never take an open file description's
+ * offset or directory lock from this work item.
+ */
+static void kwfile_process(struct work_struct *work)
+{
+	struct uk_ring_state *state = &kwfile_ring.state;
+	u32 head = READ_ONCE(state->head);
+	u32 tail = uk_ring_tail(state);
+
+	if (WARN_ON_ONCE(tail - head > UK_RING_CAPACITY))
+		return;
+	while (head != tail) {
+		kwfile_deliver(&kwfile_ring.entries[head % UK_RING_CAPACITY]);
+		head++;
+	}
+	if (uk_ring_release(state, head) && !READ_ONCE(kwfile_stopping)) {
+		struct uk_host_file_req req = { .action = UK_FILE_RING };
+
+		uk_host_file(&req);
+	}
+	kwfile_wake_submitters();
+	if (uk_ring_tail(state) != head && !READ_ONCE(kwfile_stopping))
+		schedule_work(work);
+}
+
+static DECLARE_WORK(kwfile_work, kwfile_process);
+
+static irqreturn_t kwfile_irq(int irq, void *data)
+{
+	if (!READ_ONCE(kwfile_stopping))
+		schedule_work(&kwfile_work);
+	return IRQ_HANDLED;
+}
+
+static int kwfile_submit(struct uk_host_file_req *req, struct kwfile_wait *w)
+{
+	struct uk_host_file_req cancel = { .action = UK_FILE_CANCEL };
+	s64 epoch;
+	int rc;
+
+	if (kwfile_status)
+		return kwfile_status;
+	init_completion(&w->done);
+	spin_lock(&kwfile_lock);
+	if (kwfile_stopping || kwfile_id == U64_MAX) {
+		spin_unlock(&kwfile_lock);
+		return -ESHUTDOWN;
+	}
+	w->id = ++kwfile_id;
+	refcount_inc(&w->refs);
+	hash_add(kwfile_pending, &w->link, w->id);
+	spin_unlock(&kwfile_lock);
+
+	if (w->io)
+		req->data_gpa = uk_ptr_to_gpa(w->io, req->len);
+	req->action = UK_FILE_SUBMIT;
+	req->request_id = w->id;
+	for (;;) {
+		epoch = atomic64_read(&kwfile_epoch);
+		if (READ_ONCE(kwfile_stopping)) {
+			rc = -ESHUTDOWN;
+			break;
+		}
+		rc = uk_host_file(req);
+		if (rc != -EAGAIN)
+			break;
+		rc = wait_event_interruptible(kwfile_space,
+				atomic64_read(&kwfile_epoch) != epoch);
+		if (rc)
+			break;
+	}
+	if (rc)
+		goto unpublish;
+
+	if (req->op == UK_HOST_FILE_OP_CLOSE) {
+		/* A close has its own reserved queue slot and is never
+		 * canceled. The table holds the remaining reference when
+		 * task exit or cwd replacement cannot wait.
+		 */
+		if (!w->async_close)
+			wait_for_completion_killable(&w->done);
+		return 0;
+	}
+	if (wait_for_completion_interruptible(&w->done)) {
+		cancel.request_id = w->id;
+		if (!uk_host_file(&cancel)) {
+			kwfile_wake_submitters();
+			rc = -ERESTARTSYS;
+			goto unpublish;
+		}
+		/* Already running or delivered: do not replay side effects. */
+		wait_for_completion(&w->done);
+	}
+	return 0;
+
+unpublish:
+	if (kwfile_take(w->id))
+		kwfile_put(w);
+	return rc;
+}
+
+struct kwfile {
+	struct path root;
+	bool writer, at_root, read_only, typed_links;
+	u64 token;
+	struct kwfile_wait *close;
+	struct kwfile_wait *batch;
+	size_t cursor;
+	bool pos_unknown;
+};
+
+static const struct file_operations kwfile_ops;
+static int kwfile_modify(struct uk_host_file_req *req, struct filename *name,
+			 struct file *file);
+static const struct file_operations kwfile_dir_ops;
+
+bool kwfile_is_host(struct file *file)
+{
+	return file->f_op == &kwfile_ops || file->f_op == &kwfile_dir_ops;
+}
+
+static u64 kwfile_token(struct file *file)
+{
+	return ((struct kwfile *)file->private_data)->token;
+}
+
+static struct file_system_type kwfilefs;
+
+bool kwfile_mount(const struct path *path)
+{
+	return path->mnt->mnt_sb->s_type == &kwfilefs &&
+	       path->dentry == path->mnt->mnt_sb->s_root;
+}
+
+const struct path *kwfile_root(struct file *file)
+{
+	return &((struct kwfile *)file->private_data)->root;
+}
+
+/* Pin explicit dirfds once, including across RCU retries. The walk itself
+ * selects a mount. Empty names operate directly on the original fd.
+ */
+int kwfile_route(int dfd, struct filename *name, bool in_root)
+{
+	if (!uk_host_file_enabled() || !name)
+		return 0;
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	name->kw_active = true;
+	if (dfd == AT_FDCWD || (!in_root && name->name[0] == '/'))
+		return 0;
+	if (!name->kw_start)
+		name->kw_start = fget_raw(dfd);
+	if (name->kw_start && !name->kw_dir)
+		name->kw_dir = get_file(name->kw_start);
+	if (!name->kw_dir)
+		return -EBADF;
+	if (!kwfile_is_host(name->kw_dir))
+		return 0;
+	if (!*name->name)
+		return 1;
+	if (name->kw_dir->f_op != &kwfile_dir_ops)
+		return -ENOTDIR;
+	return in_root ? -EOPNOTSUPP : 0;
+}
+
+static void kwfile_target(struct uk_host_file_target *t,
+			  struct filename *name, struct file *file)
+{
+	const char *path = name ? name->kw_path : NULL;
+
+	if (name)
+		file = name->kw_dir;
+	if (!path) {
+		t->target_kind = UK_HOST_FILE_TARGET_TOKEN;
+		t->token = kwfile_token(file);
+		return;
+	}
+	t->target_kind = UK_HOST_FILE_TARGET_PATH;
+	t->dir_token = kwfile_token(file);
+	t->path_len = strlen(path);
+	t->path_gpa = uk_ptr_to_gpa(path, t->path_len);
+}
+
+static struct kwfile_wait *kwfile_alloc(size_t capacity)
+{
+	struct kwfile_wait *w = kzalloc(struct_size(w, data, capacity), GFP_KERNEL);
+
+	if (w) {
+		refcount_set(&w->refs, 1);
+		w->capacity = capacity;
+	}
+	return w;
+}
+
+static long kwfile_call(struct uk_host_file_req *req, struct uk_file_completion *reply)
+{
+	struct kwfile_wait *w = kwfile_alloc(0);
+	long rc;
+
+	if (!w)
+		return -ENOMEM;
+	rc = kwfile_submit(req, w);
+	if (!rc) {
+		if (reply)
+			*reply = w->reply;
+		rc = w->reply.result;
+	}
+	kwfile_put(w);
+	return rc;
+}
+
+/* The file's f_pos_lock serializes iteration and seeks, including dup
+ * and fork. A short user buffer must leave the first unreported entry
+ * in the open description even though the host has read past it.
+ */
+static void kwfile_discard_batch(struct kwfile *kf)
+{
+	if (kf->batch) {
+		kwfile_put(kf->batch);
+		kf->batch = NULL;
+		kf->cursor = 0;
+	}
+}
+
+static int kwfile_release(struct inode *inode, struct file *file)
+{
+	struct kwfile *kf = file->private_data;
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_CLOSE,
+		.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN,
+		.target[0].token = kf->token,
+	};
+
+	kwfile_discard_batch(kf);
+	if (kf->token) {
+		if ((current->flags & (PF_EXITING | PF_KTHREAD)) || fatal_signal_pending(current))
+			kf->close->async_close = true;
+		kwfile_submit(&req, kf->close);
+	}
+	kwfile_put(kf->close);
+	if (kf->writer)
+		mnt_drop_write(kf->root.mnt);
+	if (kf->root.mnt)
+		path_put(&kf->root);
+	kfree(kf);
+	return 0;
+}
+
+/* Anonymous device numbers belong to this kernel. Each volume has its
+ * own inode namespace, shared by stat, fstat and directory enumeration.
+ */
+struct kwfile_volume {
+	struct hlist_node node;
+	u64 id;
+	dev_t dev;
+};
+
+struct kwfile_key {
+	u64 volume, ino;
+};
+
+struct kwfile_id {
+	struct rhash_head node;
+	struct kwfile_key key;
+	u64 lo, hi;
+};
+
+static DEFINE_MUTEX(kwfile_id_lock);
+static DEFINE_HASHTABLE(kwfile_volumes, 6);
+static struct rhashtable kwfile_ids;
+static const struct rhashtable_params kwfile_id_params = {
+	.head_offset = offsetof(struct kwfile_id, node),
+	.key_offset = offsetof(struct kwfile_id, key),
+	.key_len = sizeof(struct kwfile_key),
+};
+static bool kwfile_ids_ready;
+
+static int kwfile_device(u64 id, dev_t *dev)
+{
+	struct kwfile_volume *v;
+	int rc;
+
+	hash_for_each_possible(kwfile_volumes, v, node, id) {
+		if (v->id == id) {
+			*dev = v->dev;
+			return 0;
+		}
+	}
+	v = kmalloc_obj(*v);
+	if (!v)
+		return -ENOMEM;
+	rc = get_anon_bdev(&v->dev);
+	if (rc) {
+		kfree(v);
+		return rc;
+	}
+	v->id = id;
+	hash_add(kwfile_volumes, &v->node, id);
+	*dev = v->dev;
+	return 0;
+}
+
+/* Reserve the upper half for Windows IDs that cannot pass through. Key
+ * the table by the candidate inode so a single lookup can also detect a
+ * collision. Entries live until shutdown, so a probe chain never has holes.
+ */
+static int kwfile_wide_ino(u64 volume, u64 lo, u64 hi, u64 *ino)
+{
+	const u64 first = xxh64(&lo, sizeof(lo), hi) | BIT_ULL(63);
+	struct kwfile_key key = { volume, first };
+	struct kwfile_id *id;
+	int rc;
+
+	if (!kwfile_ids_ready) {
+		rc = rhashtable_init(&kwfile_ids, &kwfile_id_params);
+		if (rc)
+			return rc;
+		kwfile_ids_ready = true;
+	}
+	for (;;) {
+		id = rhashtable_lookup_fast(&kwfile_ids, &key, kwfile_id_params);
+		if (!id)
+			break;
+		if (id->lo == lo && id->hi == hi) {
+			*ino = key.ino;
+			return 0;
+		}
+		key.ino = (key.ino + 1) | BIT_ULL(63);
+		if (key.ino == first)
+			return -EOVERFLOW;
+	}
+
+	id = kmalloc_obj(*id);
+	if (!id)
+		return -ENOMEM;
+	id->key = key;
+	id->lo = lo;
+	id->hi = hi;
+	rc = rhashtable_insert_fast(&kwfile_ids, &id->node, kwfile_id_params);
+	if (rc) {
+		kfree(id);
+		return rc;
+	}
+	*ino = key.ino;
+	return 0;
+}
+
+static int kwfile_identity(u64 volume, u64 lo, u64 hi, dev_t *dev, u64 *ino)
+{
+	int rc;
+
+	guard(mutex)(&kwfile_id_lock);
+	if (READ_ONCE(kwfile_stopping))
+		return -ESHUTDOWN;
+	rc = kwfile_device(volume, dev);
+	if (rc)
+		return rc;
+	if (uk_host_wide_ino()) {
+		if (hi || !lo || (lo & BIT_ULL(63)))
+			return kwfile_wide_ino(volume, lo, hi, ino);
+	} else if (hi) {
+		return -EOVERFLOW;
+	}
+	*ino = lo;
+	return 0;
+}
+
+static void kwfile_free_id(void *ptr, void *arg)
+{
+	kfree(ptr);
+}
+
+static void kwfile_free_ids(void)
+{
+	struct kwfile_volume *v;
+	struct hlist_node *tmp;
+	int bucket;
+
+	guard(mutex)(&kwfile_id_lock);
+	if (kwfile_ids_ready)
+		rhashtable_free_and_destroy(&kwfile_ids, kwfile_free_id, NULL);
+	hash_for_each_safe(kwfile_volumes, bucket, tmp, v, node) {
+		hash_del(&v->node);
+		free_anon_bdev(v->dev);
+		kfree(v);
+	}
+}
+
+static int kwfile_fill_stat(struct kstat *stat, const struct uk_file_stat *s)
+{
+	static_assert(UK_FILE_STAT_BASIC == STATX_BASIC_STATS);
+	static_assert(UK_FILE_STAT_BTIME == STATX_BTIME);
+	memset(stat, 0, sizeof(*stat));
+	if ((s->mask & ~STATX_BTIME) != STATX_BASIC_STATS ||
+	    (!S_ISREG(s->mode) && !S_ISDIR(s->mode) && !S_ISLNK(s->mode)))
+		return -EIO;
+	if (s->mode > U16_MAX || s->size > MAX_LFS_FILESIZE || s->blocks > S64_MAX ||
+	    s->blksize > INT_MAX || s->atime_nsec >= NSEC_PER_SEC ||
+	    s->mtime_nsec >= NSEC_PER_SEC || s->ctime_nsec >= NSEC_PER_SEC ||
+	    s->btime_nsec >= NSEC_PER_SEC)
+		return -EOVERFLOW;
+	stat->uid = make_kuid(&init_user_ns, s->uid);
+	stat->gid = make_kgid(&init_user_ns, s->gid);
+	if (!uid_valid(stat->uid) || !gid_valid(stat->gid))
+		return -EOVERFLOW;
+	stat->result_mask = s->mask;
+	stat->mode = s->mode;
+	stat->nlink = s->nlink;
+	stat->size = s->size;
+	stat->blocks = s->blocks;
+	stat->blksize = s->blksize;
+	stat->atime = (struct timespec64){ s->atime, s->atime_nsec };
+	stat->mtime = (struct timespec64){ s->mtime, s->mtime_nsec };
+	stat->ctime = (struct timespec64){ s->ctime, s->ctime_nsec };
+	if (s->mask & STATX_BTIME)
+		stat->btime = (struct timespec64){ s->btime, s->btime_nsec };
+	return kwfile_identity(s->dev, s->ino_lo, s->ino_hi, &stat->dev, &stat->ino);
+}
+
+int kwfile_stat(struct filename *name, struct file *file, int flags, struct kstat *stat)
+{
+	struct uk_file_stat attrs;
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_STAT,
+		.flags = (flags & AT_SYMLINK_NOFOLLOW) ? UK_FILE_NOFOLLOW : 0,
+		.len = sizeof(attrs),
+	};
+	kwfile_target(req.target, name, file);
+	struct kwfile_wait *w = kwfile_alloc(req.len);
+	long rc;
+
+	if (!w)
+		return -ENOMEM;
+	rc = kwfile_submit(&req, w);
+	if (!rc) {
+		rc = w->reply.result;
+		if (rc >= 0) {
+			if (rc || w->reply.data_len != sizeof(attrs)) {
+				rc = -EIO;
+			} else {
+				memcpy(&attrs, w->data, sizeof(attrs));
+				rc = kwfile_fill_stat(stat, &attrs);
+			}
+		}
+	}
+	kwfile_put(w);
+	return rc;
+}
+
+int kwfile_chmod(struct filename *name, struct file *file, umode_t mode, int flags)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_CHMOD,
+		.flags = (flags & AT_SYMLINK_NOFOLLOW) ? UK_FILE_NOFOLLOW : 0,
+		.mode = mode & S_IALLUGO,
+	};
+	kwfile_target(req.target, name, file);
+
+	return kwfile_modify(&req, name, file);
+}
+
+int kwfile_chown(struct filename *name, struct file *file, uid_t user, gid_t group,
+		 int flags)
+{
+	kuid_t uid = make_kuid(current_user_ns(), user);
+	kgid_t gid = make_kgid(current_user_ns(), group);
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_CHOWN,
+		.flags = (flags & AT_SYMLINK_NOFOLLOW) ? UK_FILE_NOFOLLOW : 0,
+		.uid = from_kuid(&init_user_ns, uid),
+		.gid = from_kgid(&init_user_ns, gid),
+	};
+	kwfile_target(req.target, name, file);
+
+	/* Only an explicit -1 can leave the corresponding field unchanged. */
+	if ((user != (uid_t)-1 && !uid_valid(uid)) ||
+	    (group != (gid_t)-1 && !gid_valid(gid)))
+		return -EINVAL;
+	return kwfile_modify(&req, name, file);
+}
+
+/*
+ * A host view needs one contiguous allocation. Try the requested length
+ * first, then drop one page order at a time without reclaim for large
+ * buffers. An append must fit in a single host write.
+ */
+static struct kwfile_wait *kwfile_alloc_io(size_t *len, bool append)
+{
+	size_t size = min_t(size_t, *len, KMALLOC_MAX_SIZE);
+	struct kwfile_wait *w;
+
+	if (append && size != *len)
+		return NULL;
+	w = kwfile_alloc(0);
+	if (!w)
+		return NULL;
+	for (;;) {
+		gfp_t flags = size > PAGE_SIZE ? GFP_NOWAIT | __GFP_NOWARN : GFP_KERNEL;
+
+		w->io = kmalloc(size, flags);
+		if (w->io) {
+			*len = size;
+			return w;
+		}
+		if (append || size <= PAGE_SIZE)
+			break;
+		size = rounddown_pow_of_two(size - 1);
+	}
+	kwfile_put(w);
+	return NULL;
+}
+
+static ssize_t kwfile_read_data(struct uk_host_file_req *req, struct kwfile_wait *w)
+{
+	long rc = kwfile_submit(req, w);
+
+	if (rc)
+		return rc;
+	rc = w->reply.result;
+	if (rc >= 0 && (rc > req->len || (!w->io && rc != w->reply.data_len)))
+		return -EIO;
+	return rc;
+}
+
+int kwfile_readlink(struct filename *name, char __user *buf, int size)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_READLINK,
+		.len = min_t(int, size, UK_FILE_MAX_PATH),
+	};
+	ssize_t rc;
+
+	/* We never open a symlink itself (O_PATH is unsupported). */
+	if (!name->name[0])
+		return -ENOENT;
+	kwfile_target(req.target, name, NULL);
+	struct kwfile_wait *w = kwfile_alloc(req.len);
+
+	if (!w)
+		return -ENOMEM;
+	rc = kwfile_read_data(&req, w);
+	if (rc > 0 && copy_to_user(buf, w->data, rc))
+		rc = -EFAULT;
+	kwfile_put(w);
+	return rc;
+}
+
+static ssize_t kwfile_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_READ,
+		.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN,
+		.target[0].token = kwfile_token(iocb->ki_filp),
+	};
+	struct kwfile_wait *w;
+	size_t len = iov_iter_count(to);
+	ssize_t done = 0, rc = 0;
+
+	if (!is_sync_kiocb(iocb) || (!user_backed_iter(to) && !iov_iter_is_kvec(to)) ||
+	    (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT)))
+		return -EOPNOTSUPP;
+	if (!len)
+		return 0;
+	if (iocb->private && ((struct kwfile *)iocb->ki_filp->private_data)->pos_unknown)
+		return -EIO;
+	w = kwfile_alloc_io(&len, false);
+	if (!w)
+		return -ENOMEM;
+	while (iov_iter_count(to)) {
+		size_t copied;
+
+		req.offset = iocb->ki_pos;
+		req.len = min(len, iov_iter_count(to));
+		rc = kwfile_read_data(&req, w);
+		copied = rc > 0 ? copy_to_iter(w->io, rc, to) : 0;
+		iocb->ki_pos += copied;
+		done += copied;
+		if (rc <= 0)
+			break;
+		if (copied != rc) {
+			rc = -EFAULT;
+			break;
+		}
+		if (copied < req.len || signal_pending(current))
+			break;
+	}
+	kwfile_put(w);
+	return done ?: rc;
+}
+
+/* Each accepted submission owns its input until completion. An append
+ * is always one host write, including the entire vector.
+ */
+static ssize_t kwfile_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct kwfile *kf = iocb->ki_filp->private_data;
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_WRITE,
+		.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN,
+		.target[0].token = kf->token,
+	};
+	bool append = iocb->ki_flags & IOCB_APPEND;
+	size_t len = iov_iter_count(from);
+	ssize_t done = 0, rc = 0;
+	struct kwfile_wait *w;
+
+	if (!len)
+		return 0;
+	if (!is_sync_kiocb(iocb) || !user_backed_iter(from) ||
+	    (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT | IOCB_ATOMIC)))
+		return -EOPNOTSUPP;
+	if (append) {
+		req.flags |= UK_FILE_APPEND;
+		if (iocb->private)
+			req.flags |= UK_FILE_UPDATE_POS;
+	} else if (iocb->private && kf->pos_unknown) {
+		return -EIO;
+	}
+	if (iocb->ki_flags & IOCB_SYNC)
+		req.flags |= UK_FILE_SYNC;
+	if (iocb->ki_flags & IOCB_DSYNC)
+		req.flags |= UK_FILE_DSYNC;
+	w = kwfile_alloc_io(&len, append);
+	if (!w)
+		return -ENOMEM;
+	while (iov_iter_count(from)) {
+		size_t want = min(len, iov_iter_count(from));
+		size_t copied = copy_from_iter(w->io, want, from);
+
+		if (!copied || (append && copied != want)) {
+			iov_iter_revert(from, copied);
+			rc = -EFAULT;
+			break;
+		}
+		req.offset = iocb->ki_pos;
+		req.len = copied;
+		rc = kwfile_submit(&req, w);
+		if (!rc)
+			rc = w->reply.result;
+		if (rc > (ssize_t)copied)
+			rc = -EIO;
+		if (rc <= 0) {
+			iov_iter_revert(from, copied);
+			break;
+		}
+		iov_iter_revert(from, copied - rc);
+		done += rc;
+		if (!append) {
+			iocb->ki_pos += rc;
+		} else if (iocb->private) {
+			/* Never replay a successful append on a position error. */
+			kf->pos_unknown = (w->reply.flags & UK_FILE_END_UNKNOWN) ||
+				w->reply.end_offset > MAX_LFS_FILESIZE ||
+				w->reply.end_offset < rc;
+			iocb->ki_pos = kf->pos_unknown ? 0 : w->reply.end_offset;
+		}
+		if (append || rc < want || signal_pending(current))
+			break;
+	}
+	kwfile_put(w);
+	return done ?: rc;
+}
+
+static int kwfile_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_FSYNC,
+		.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN,
+		.target[0].token = kwfile_token(file),
+		.flags = datasync ? UK_FILE_DSYNC : 0,
+	};
+
+	return kwfile_call(&req, NULL);
+}
+
+int kwfile_truncate(struct filename *name, struct file *file, loff_t length)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_TRUNCATE,
+		.offset = length,
+	};
+	kwfile_target(req.target, name, file);
+
+	if (length < 0 || (file && !(file->f_mode & FMODE_WRITE)))
+		return -EINVAL;
+	return kwfile_modify(&req, name, file);
+}
+
+static loff_t kwfile_seek(struct file *file, loff_t off, int whence)
+{
+	struct kwfile *kf = file->private_data;
+	struct kstat stat;
+	loff_t pos;
+	int rc;
+
+	if (whence == SEEK_CUR && kf->pos_unknown)
+		return -EIO;
+	if (whence == SEEK_END) {
+		rc = kwfile_stat(NULL, file, 0, &stat);
+		if (rc)
+			return rc;
+		if (check_add_overflow(off, stat.size, &off))
+			return -EINVAL;
+		whence = SEEK_SET;
+	}
+	if (whence != SEEK_SET && whence != SEEK_CUR)
+		return -EOPNOTSUPP;
+	pos = generic_file_llseek_size(file, off, whence, MAX_LFS_FILESIZE, 0);
+	if (pos >= 0 && whence == SEEK_SET)
+		kf->pos_unknown = false;
+	return pos;
+}
+
+static ssize_t kwfile_dir_read(struct kiocb *iocb, struct iov_iter *to)
+{
+	return -EISDIR;
+}
+
+static loff_t kwfile_dir_seek(struct file *file, loff_t off, int whence)
+{
+	loff_t pos;
+
+	if (whence != SEEK_SET && whence != SEEK_CUR)
+		return -EINVAL;
+	pos = generic_file_llseek_size(file, off, whence, MAX_LFS_FILESIZE, 0);
+	if (pos >= 0 && (whence != SEEK_CUR || off))
+		kwfile_discard_batch(file->private_data);
+	return pos;
+}
+
+static int kwfile_fetch_dir(struct kwfile *kf, loff_t pos, int count)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_READDIR,
+		.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN,
+		.target[0].token = kf->token,
+		.offset = pos,
+	};
+	/* count is a hint. Even a one-entry caller needs room for a
+	 * complete host record. Keep leftovers until the next call.
+	 */
+	size_t len = max_t(int, count, UK_FILE_DIR_MIN);
+	struct kwfile_wait *w = kwfile_alloc_io(&len, false);
+	ssize_t rc;
+
+	if (!w)
+		return -ENOMEM;
+	req.len = len;
+	rc = kwfile_read_data(&req, w);
+	if (rc > 0)
+		kf->batch = w;
+	else
+		kwfile_put(w);
+	return rc;
+}
+
+static int kwfile_iterate(struct file *file, struct dir_context *ctx)
+{
+	struct kwfile *kf = file->private_data;
+	bool emitted = false;
+
+	for (;;) {
+		struct uk_file_dirent entry;
+		const char *name;
+		size_t left, size;
+		dev_t dev;
+		u64 ino;
+		int rc;
+
+		if (!kf->batch) {
+			if (emitted && (!ctx->count || signal_pending(current)))
+				return 0;
+			rc = kwfile_fetch_dir(kf, ctx->pos, ctx->count);
+			if (rc <= 0)
+				return rc;
+		}
+
+		left = kf->batch->reply.result - kf->cursor;
+		if (left < sizeof(entry))
+			return -EIO;
+		name = kf->batch->io + kf->cursor;
+		memcpy(&entry, name, sizeof(entry));
+		name += sizeof(entry);
+		size = ALIGN(sizeof(entry) + entry.name_len, 8);
+		if (!entry.name_len || size > left || entry.type > S_DT_MASK ||
+		    entry.cookie > S64_MAX || entry.cookie != (u64)ctx->pos + 1 ||
+		    memchr(name, '/', entry.name_len) || memchr(name, 0, entry.name_len))
+			return -EIO;
+
+		rc = kwfile_identity(entry.dev, entry.ino_lo, entry.ino_hi, &dev, &ino);
+		if (rc)
+			return rc;
+		/* At the mount root ".." belongs to the guest parent. */
+		if (kf->at_root && entry.name_len == 2 && !memcmp(name, "..", 2)) {
+			struct path up = kf->root;
+
+			path_get(&up);
+			if (follow_up(&up)) {
+				struct dentry *parent = dget_parent(up.dentry);
+
+				ino = d_inode(parent)->i_ino;
+				dput(parent);
+			}
+			path_put(&up);
+		}
+		if (!dir_emit(ctx, name, entry.name_len, ino, entry.type))
+			return 0;
+		emitted = true;
+		ctx->pos = entry.cookie;
+		kf->cursor += size;
+		if (size == left)
+			kwfile_discard_batch(kf);
+	}
+}
+
+/* ELF PT_LOAD and dynamic loaders only need private mappings. Let the
+ * normal file fault and COW paths do the work. Each open has its own
+ * mapping, with no dirty pages or shared writeback to the host.
+ */
+static int kwfile_read_folio(struct file *file, struct folio *folio)
+{
+	loff_t pos = folio_pos(folio);
+	loff_t size = i_size_read(folio->mapping->host);
+	size_t len = folio_size(folio), done = 0;
+	int error = 0;
+
+	if (!file || pos >= size) {
+		error = -EIO;
+		goto out;
+	}
+	len = min_t(loff_t, len, size - pos);
+	while (done < len) {
+		ssize_t n = kernel_read(file, folio_address(folio) + done, len - done, &pos);
+
+		if (n <= 0) {
+			error = n ?: -EIO;
+			goto out;
+		}
+		done += n;
+	}
+	if (done < folio_size(folio))
+		folio_zero_segment(folio, done, folio_size(folio));
+	flush_dcache_folio(folio);
+	folio_mark_uptodate(folio);
+out:
+	folio_unlock(folio);
+	return error;
+}
+
+static const struct address_space_operations kwfile_aops = {
+	.read_folio = kwfile_read_folio,
+};
+
+static int kwfile_mmap_prepare(struct vm_area_desc *desc)
+{
+	struct kstat st;
+	int rc;
+
+	if (vma_flags_test(&desc->vma_flags, VMA_MAYSHARE_BIT))
+		return -ENODEV;
+	rc = kwfile_stat(NULL, desc->file, 0, &st);
+	if (rc)
+		return rc;
+	if (!S_ISREG(st.mode))
+		return -ENODEV;
+	i_size_write(file_inode(desc->file), st.size);
+	return generic_file_mmap_prepare(desc);
+}
+
+static const struct file_operations kwfile_ops = {
+	.mmap_prepare = kwfile_mmap_prepare,
+	.release = kwfile_release,
+	.fsync = kwfile_fsync,
+	.read_iter = kwfile_read_iter,
+	.write_iter = kwfile_write_iter,
+	.llseek = kwfile_seek,
+};
+
+static const struct file_operations kwfile_dir_ops = {
+	.release = kwfile_release,
+	.fsync = kwfile_fsync,
+	.read_iter = kwfile_dir_read,
+	.llseek = kwfile_dir_seek,
+	.iterate_shared = kwfile_iterate,
+};
+
+/* d_path() is used by /proc/self/exe and thus by $ORIGIN. The name
+ * stored on the disconnected dentry is a guest path, never a host path.
+ */
+static char *kwfile_dname(struct dentry *dentry, char *buf, int size)
+{
+	int len = dentry->d_name.len + 1;
+
+	if (len > size)
+		return ERR_PTR(-ENAMETOOLONG);
+	return memcpy(buf + size - len, dentry->d_name.name, len);
+}
+
+static const struct dentry_operations kwfile_dops = {
+	.d_dname = kwfile_dname,
+};
+
+static struct file *kwfile_description(struct kwfile *kf, struct vfsmount *mnt,
+				       int flags, const char *label)
+{
+	struct inode *inode;
+	struct file *file;
+
+	if (!mnt)
+		return anon_inode_create_getfile("[kwfile]", &kwfile_ops, kf, flags, NULL);
+	inode = new_inode_pseudo(mnt->mnt_sb);
+	if (!inode)
+		return ERR_PTR(-ENOMEM);
+	inode->i_ino = get_next_ino();
+	inode->i_mode = S_IFREG | 0600;
+	inode->i_flags |= S_NOATIME | S_PRIVATE;
+	inode->i_mapping->a_ops = &kwfile_aops;
+	simple_inode_init_ts(inode);
+	clear_nlink(inode);
+	file = alloc_file_pseudo(inode, mnt, label ?: "[kwfile]", flags, &kwfile_ops);
+	if (IS_ERR(file)) {
+		iput(inode);
+		return file;
+	}
+	file->private_data = kf;
+	return file;
+}
+
+/* Allocate the file and its final release before publishing a token. */
+static struct file *kwfile_acquire(struct uk_host_file_req *req, int flags,
+				   struct vfsmount *mnt, const char *label)
+{
+	struct uk_file_completion reply;
+	struct kwfile *kf;
+	struct file *file;
+	long rc;
+
+	kf = kzalloc_obj(*kf);
+	if (!kf)
+		return ERR_PTR(-ENOMEM);
+	kf->close = kwfile_alloc(0);
+	if (!kf->close) {
+		kfree(kf);
+		return ERR_PTR(-ENOMEM);
+	}
+	kf->close->async_close = req->op == UK_HOST_FILE_OP_CHDIR ||
+				 req->target[0].target_kind == UK_HOST_FILE_TARGET_EXPORT;
+	file = kwfile_description(kf, mnt, flags, label);
+	if (IS_ERR(file)) {
+		kwfile_put(kf->close);
+		kfree(kf);
+		return file;
+	}
+	rc = kwfile_call(req, &reply);
+	if (rc < 0)
+		goto fail;
+	kf->token = reply.token;
+	kf->at_root = reply.flags & UK_FILE_AT_ROOT;
+	kf->read_only = reply.flags & UK_FILE_READ_ONLY;
+	kf->typed_links = reply.flags & UK_FILE_TYPED_LINK;
+	if (rc || !kf->token ||
+	    ((flags & O_DIRECTORY) && !(reply.flags & UK_FILE_DIRECTORY))) {
+		rc = -EIO;
+		goto fail;
+	}
+	if (reply.flags & UK_FILE_DIRECTORY)
+		replace_fops(file, &kwfile_dir_ops);
+	else
+		file->f_mode |= FMODE_PREAD | FMODE_PWRITE;
+	file->f_flags = flags & ~(O_CLOEXEC | O_CREAT | O_TRUNC | O_EXCL | O_NOCTTY);
+	file->f_mode |= FMODE_ATOMIC_POS;
+	file->f_iocb_flags = iocb_flags(file);
+	return file;
+fail:
+	fput(file);
+	return ERR_PTR(rc);
+}
+
+/* Read one candidate relative to the pinned directory. A missing
+ * final name may be a create. Only the real operation decides that.
+ */
+static int kwfile_expand(struct file *base, const char *p, const char *end,
+			 char **expanded)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_READLINK,
+		.len = UK_FILE_MAX_PATH,
+		.target[0].target_kind = UK_HOST_FILE_TARGET_PATH,
+		.target[0].dir_token = kwfile_token(base),
+		.target[0].path_len = end - p,
+		.target[0].path_gpa = uk_ptr_to_gpa(p, end - p),
+	};
+	struct kwfile_wait *w = kwfile_alloc(req.len);
+	const char *leaf = end;
+	char *s;
+	size_t prefix, tail;
+	long n;
+	int rc = 0;
+
+	if (!w)
+		return -ENOMEM;
+	n = kwfile_read_data(&req, w);
+	if (n == -EINVAL || n == -ENOENT)
+		goto out;
+	if (n <= 0 || memchr(w->data, 0, n)) {
+		rc = n < 0 ? n : -EIO;
+		goto out;
+	}
+	while (leaf > p && leaf[-1] != '/')
+		leaf--;
+	prefix = w->data[0] == '/' ? 0 : leaf - p;
+	tail = strlen(end);
+	if (prefix + n + tail >= PATH_MAX) {
+		rc = -ENAMETOOLONG;
+		goto out;
+	}
+	s = kmalloc(prefix + n + tail + 1, GFP_KERNEL);
+	if (!s) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	memcpy(s, p, prefix);
+	memcpy(s + prefix, w->data, n);
+	memcpy(s + prefix + n, end, tail + 1);
+	*expanded = s;
+out:
+	kwfile_put(w);
+	return rc;
+}
+
+/* Keep the single-request fast path. A checked parent step can also
+ * encounter a link before the terminal operation sees the pathname.
+ */
+int kwfile_resolve(struct filename *name, const struct path *root, const char **path,
+		   bool follow, char **expanded)
+{
+	struct file *base = name->kw_dir;
+	const char *p = *path, *q;
+
+	if (!base || !kwfile_is_host(base)) {
+		if (base)
+			fput(base);
+		base = get_file(root->mnt->mnt_sb->s_fs_info);
+		name->kw_dir = base;
+	}
+scan:
+	for (q = p; *q;) {
+		const char *end = strchrnul(q, '/');
+
+		if (end - q == 2 && q[0] == '.' && q[1] == '.') {
+			struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_CHDIR };
+			struct kwfile *kf = base->private_data;
+			struct file *next;
+
+			if (q == p && kf->at_root) {
+				fput(base);
+				name->kw_dir = NULL;
+				*path = q;
+				return 0;
+			}
+			if (q == p)
+				q = end;
+			req.target[0].target_kind = UK_HOST_FILE_TARGET_PATH;
+			req.target[0].dir_token = kf->token;
+			req.target[0].path_len = q - p;
+			req.target[0].path_gpa = uk_ptr_to_gpa(p, q - p);
+			next = kwfile_acquire(&req, O_RDONLY | O_DIRECTORY, NULL, NULL);
+			if (IS_ERR(next)) {
+				if (kwfile_retry(name, PTR_ERR(next)))
+					goto scan;
+				return PTR_ERR(next);
+			}
+			fput(base);
+			name->kw_dir = base = next;
+			while (*q == '/')
+				q++;
+			p = q;
+		} else {
+			if (name->kw_links && (*end || follow) &&
+			    !(end - q == 1 && *q == '.')) {
+				int rc = kwfile_expand(base, p, end, expanded);
+
+				if (rc || *expanded)
+					return rc;
+			}
+			q = end;
+			while (*q == '/')
+				q++;
+		}
+	}
+	name->kw_path = kstrdup(*p ? p : ".", GFP_KERNEL);
+	if (!name->kw_path)
+		return -ENOMEM;
+	name->kw_root = *root;
+	path_get(root);
+	return 1;
+}
+
+static int kwfile_modify(struct uk_host_file_req *req, struct filename *name,
+			 struct file *file)
+{
+	struct vfsmount *mnt = file ? kwfile_root(file)->mnt :
+		(name->kw_root.mnt ?: kwfile_root(name->kw_dir)->mnt);
+	int rc = mnt_want_write(mnt);
+
+	if (rc)
+		return rc;
+	rc = kwfile_call(req, NULL);
+	mnt_drop_write(mnt);
+	return rc;
+}
+
+static void kwfile_creation(struct uk_host_file_req *req, umode_t mode)
+{
+	req->mode = mode & S_IALLUGO & ~current_umask();
+	req->uid = from_kuid(&init_user_ns, current_fsuid());
+	req->gid = from_kgid(&init_user_ns, current_fsgid());
+}
+
+/* A typed link needs a guest lookup. Pin the actual link parent for both
+ * the relative target walk and the final create. An absolute target still
+ * starts at the guest root, even if it lives outside the export.
+ */
+static int kwfile_typed_link(struct filename *name, const char *text,
+			     struct uk_host_file_req *req)
+{
+	CLASS(filename_kernel, target)(text);
+	struct uk_host_file_req open = { .op = UK_HOST_FILE_OP_CHDIR };
+	const char *slash = strrchr(name->kw_path, '/');
+	const char *leaf = slash ? slash + 1 : name->kw_path;
+	char dot[] = ".";
+	const char *parent = slash ? name->kw_path : dot;
+	struct kwfile *kf;
+	struct file *dir;
+	struct path path;
+	struct kstat st;
+	int rc;
+
+	if (IS_ERR(target))
+		return PTR_ERR(target);
+	rc = kwfile_stat(name, NULL, AT_SYMLINK_NOFOLLOW, &st);
+	if (rc != -ENOENT)
+		return rc ?: -EEXIST;
+	if (!*leaf)
+		return -ENOENT;
+
+	open.target[0].target_kind = UK_HOST_FILE_TARGET_PATH;
+	open.target[0].dir_token = kwfile_token(name->kw_dir);
+	open.target[0].path_len = slash ? slash - parent : 1;
+	open.target[0].path_gpa = uk_ptr_to_gpa(parent, open.target[0].path_len);
+	dir = kwfile_acquire(&open, O_RDONLY | O_DIRECTORY, NULL, NULL);
+	if (IS_ERR(dir))
+		return PTR_ERR(dir);
+	kf = dir->private_data;
+	kf->root = name->kw_root;
+	path_get(&kf->root);
+
+	/* path_init borrows kw_start instead of looking up a numeric fd. */
+	target->kw_active = true;
+	if (*text != '/')
+		target->kw_start = get_file(dir);
+retry:
+	rc = filename_lookup(-1, target, LOOKUP_FOLLOW, &path, NULL);
+	if (rc == 1) {
+		rc = kwfile_stat(target, NULL, 0, &st);
+		if (kwfile_retry(target, rc))
+			goto retry;
+		if (!rc && S_ISDIR(st.mode))
+			req->flags |= UK_FILE_DIRECTORY;
+	} else if (!rc) {
+		if (d_is_dir(path.dentry))
+			req->flags |= UK_FILE_DIRECTORY;
+		path_put(&path);
+	}
+	if (!rc) {
+		req->flags |= UK_FILE_TYPED_LINK;
+		req->target[0].dir_token = kf->token;
+		req->target[0].path_len = strlen(leaf);
+		req->target[0].path_gpa = uk_ptr_to_gpa(leaf, strlen(leaf));
+		rc = kwfile_modify(req, name, NULL);
+	}
+	fput(dir);
+	return rc;
+}
+
+int kwfile_symlink(struct filename *name, const char *text)
+{
+	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_SYMLINK };
+	struct file *root = name->kw_root.mnt->mnt_sb->s_fs_info;
+	struct kwfile *kf = root->private_data;
+
+	if (__mnt_is_readonly(name->kw_root.mnt))
+		return -EROFS;
+	kwfile_target(req.target, name, NULL);
+	req.target[1].target_kind = UK_HOST_FILE_TARGET_LINK_TEXT;
+	req.target[1].path_len = strlen(text);
+	req.target[1].path_gpa = uk_ptr_to_gpa(text, strlen(text));
+	if (kf->typed_links)
+		return kwfile_typed_link(name, text, &req);
+	return kwfile_modify(&req, name, NULL);
+}
+
+int kwfile_mkdir(struct filename *name, umode_t mode)
+{
+	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_MKDIR };
+	kwfile_target(req.target, name, NULL);
+
+	kwfile_creation(&req, mode);
+	return kwfile_modify(&req, name, NULL);
+}
+
+int kwfile_unlink(struct filename *name, int flags)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_UNLINK,
+		.flags = (flags & AT_REMOVEDIR) ? UK_FILE_DIRECTORY : 0,
+	};
+	kwfile_target(req.target, name, NULL);
+
+	return kwfile_modify(&req, name, NULL);
+}
+
+int kwfile_rename(struct filename *old, struct filename *new, unsigned int flags)
+{
+	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_RENAME };
+
+	if (flags & RENAME_WHITEOUT)
+		return -EOPNOTSUPP;
+	if (flags & RENAME_NOREPLACE)
+		req.flags |= UK_FILE_NOREPLACE;
+	if (flags & RENAME_EXCHANGE)
+		req.flags |= UK_FILE_EXCHANGE;
+	kwfile_target(&req.target[0], old, NULL);
+	kwfile_target(&req.target[1], new, NULL);
+	return kwfile_modify(&req, old, NULL);
+}
+
+static struct file *kwfile_open(struct filename *name, const struct open_how *how,
+				const char *label)
+{
+	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_OPEN };
+	int flags = how->flags;
+
+	if (how->resolve || how->flags & ~(u64)(O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
+	    O_LARGEFILE | O_NOCTTY | O_NONBLOCK | O_APPEND | O_EXCL | O_SYNC |
+	    O_ACCMODE | O_TRUNC | O_CREAT))
+		return ERR_PTR(-EOPNOTSUPP);
+	if ((flags & O_ACCMODE) == O_ACCMODE)
+		return ERR_PTR(-EINVAL);
+	if (flags & O_WRONLY)
+		req.flags |= UK_FILE_WRITE;
+	if (flags & O_RDWR)
+		req.flags |= UK_FILE_RDWR;
+	if (flags & O_TRUNC)
+		req.flags |= UK_FILE_TRUNCATE;
+	if (flags & O_CREAT) {
+		req.op = UK_HOST_FILE_OP_CREATE;
+		req.flags |= UK_FILE_CREATE;
+		kwfile_creation(&req, how->mode);
+	}
+	if ((flags & O_SYNC) == __O_SYNC)
+		flags |= O_DSYNC;
+	if (flags & O_DIRECTORY)
+		req.flags |= UK_FILE_DIRECTORY;
+	if (flags & O_NOFOLLOW)
+		req.flags |= UK_FILE_NOFOLLOW;
+	if (flags & O_NONBLOCK)
+		req.flags |= UK_FILE_NONBLOCK;
+	if (flags & O_APPEND)
+		req.flags |= UK_FILE_APPEND;
+	if (flags & O_EXCL)
+		req.flags |= UK_FILE_EXCL;
+	if (flags & __O_SYNC)
+		req.flags |= UK_FILE_SYNC;
+	if (flags & O_DSYNC)
+		req.flags |= UK_FILE_DSYNC;
+	kwfile_target(req.target, name, NULL);
+
+	bool writer = flags & (O_CREAT | O_TRUNC | O_WRONLY | O_RDWR);
+	struct file *file;
+	struct kwfile *kf;
+	int rc;
+
+	if (writer) {
+		rc = mnt_want_write(name->kw_root.mnt);
+		if (rc)
+			return ERR_PTR(rc);
+	}
+	file = kwfile_acquire(&req, flags, name->kw_root.mnt, label);
+	if (IS_ERR(file)) {
+		if (writer)
+			mnt_drop_write(name->kw_root.mnt);
+		return file;
+	}
+	kf = file->private_data;
+	kf->root = name->kw_root;
+	path_get(&kf->root);
+	kf->writer = flags & (O_WRONLY | O_RDWR);
+	if (writer && !kf->writer)
+		mnt_drop_write(kf->root.mnt);
+	return file;
+}
+
+/* GETCWD is relative to the export. Its root is the empty string. */
+static int kwfile_dirname(struct file *dir, struct kwfile_wait *w)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_GETCWD,
+		.len = PATH_MAX,
+	};
+	int rc;
+
+	kwfile_target(req.target, NULL, dir);
+	rc = kwfile_read_data(&req, w);
+	if (rc >= 0 && (!rc || w->data[0] == '/' || w->data[rc - 1] ||
+			memchr(w->data, 0, rc - 1)))
+		return -EIO;
+	return rc;
+}
+
+static int kwfile_exec_path(struct filename *name, char *buf)
+{
+	struct kwfile *base = name->kw_dir->private_data;
+	const char *p = name->kw_path;
+	char *root = d_path(&name->kw_root, buf, PATH_MAX);
+	size_t len;
+
+	if (IS_ERR(root))
+		return PTR_ERR(root);
+	len = strlen(root);
+	memmove(buf, root, len + 1);
+	if (len && buf[len - 1] == '/')
+		len--;
+	if (!base->at_root) {
+		struct kwfile_wait *w = kwfile_alloc(PATH_MAX);
+		int rc;
+
+		if (!w)
+			return -ENOMEM;
+		rc = kwfile_dirname(name->kw_dir, w);
+		if (rc > 1 && len + rc < PATH_MAX) {
+			buf[len++] = '/';
+			memcpy(buf + len, w->data, rc - 1);
+			len += rc - 1;
+		} else if (rc > 1) {
+			rc = -ENAMETOOLONG;
+		}
+		kwfile_put(w);
+		if (rc < 0)
+			return rc;
+	}
+	/* Parent steps were already resolved against pinned directories.
+	 * Only redundant separators and "." remain in the suffix.
+	 */
+	while (*p) {
+		size_t n = strcspn(p, "/");
+
+		if (n && !(n == 1 && *p == '.')) {
+			if (len + 1 + n >= PATH_MAX)
+				return -ENAMETOOLONG;
+			buf[len++] = '/';
+			memcpy(buf + len, p, n);
+			len += n;
+		}
+		p += n;
+		if (*p)
+			p++;
+	}
+	buf[len] = 0;
+	return 0;
+}
+
+static int kwfile_exec_check(struct file *file)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_ACCESS,
+		.mode = MAY_EXEC,
+		.flags = UK_FILE_EACCESS,
+	};
+	struct kstat st;
+	struct inode *inode = file_inode(file);
+	int rc = kwfile_stat(NULL, file, 0, &st);
+
+	if (rc)
+		return rc;
+	if (!S_ISREG(st.mode) || !(st.mode & 0111))
+		return -EACCES;
+	kwfile_target(req.target, NULL, file);
+	rc = kwfile_call(&req, NULL);
+	if (rc)
+		return rc;
+	/* Never import privilege transitions from host mode bits. */
+	inode->i_mode = S_IFREG | (st.mode & 0777);
+	inode->i_uid = st.uid;
+	inode->i_gid = st.gid;
+	i_size_write(inode, st.size);
+	file->f_flags |= __FMODE_EXEC;
+	return inode_permission(&nop_mnt_idmap, inode, MAY_EXEC);
+}
+
+struct file *kwfile_openat(int dfd, struct filename *name, const struct open_flags *op,
+			   const struct open_how *how, bool exec)
+{
+	struct file *file;
+	int rc = kwfile_route(dfd, name, how->resolve & RESOLVE_IN_ROOT);
+
+	if (rc)
+		return ERR_PTR(rc < 0 ? rc : -EOPNOTSUPP);
+	for (;;) {
+		char *label __free(kfree) = NULL;
+
+		file = do_file_open(dfd, name, op);
+		if (file)
+			return file;
+		if (exec) {
+			if (path_noexec(&name->kw_root))
+				return ERR_PTR(-EACCES);
+			label = kmalloc(PATH_MAX, GFP_KERNEL);
+			if (!label)
+				return ERR_PTR(-ENOMEM);
+			rc = kwfile_exec_path(name, label);
+			if (rc)
+				return ERR_PTR(rc);
+		}
+		file = kwfile_open(name, how, label);
+		if (!IS_ERR(file))
+			break;
+		if (!kwfile_retry(name, PTR_ERR(file)))
+			return file;
+	}
+	if (exec) {
+		rc = kwfile_exec_check(file);
+		if (rc) {
+			fput(file);
+			return ERR_PTR(rc);
+		}
+	}
+	return file;
+}
+
+int kwfile_chdir(struct filename *name, struct file *dir)
+{
+	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_CHDIR };
+	struct file *file;
+
+	kwfile_target(req.target, name, dir);
+	file = kwfile_acquire(&req, O_RDONLY | O_DIRECTORY, NULL, NULL);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	kwfile_set_pwd(current->fs, dir ? kwfile_root(dir) : &name->kw_root, file);
+	return 0;
+}
+
+int kwfile_access(struct filename *name, int mode, int flags)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_ACCESS,
+		.mode = mode,
+	};
+	kwfile_target(req.target, name, NULL);
+
+	if ((mode & MAY_WRITE) && __mnt_is_readonly(name->kw_root.mnt ?:
+						    kwfile_root(name->kw_dir)->mnt))
+		return -EROFS;
+	if (flags & AT_EACCESS)
+		req.flags |= UK_FILE_EACCESS;
+	if (flags & AT_SYMLINK_NOFOLLOW)
+		req.flags |= UK_FILE_NOFOLLOW;
+	return kwfile_call(&req, NULL);
+}
+
+long kwfile_getcwd(char __user *buf, unsigned long size, struct file *dir,
+		   const char *prefix)
+{
+	struct kwfile_wait *w = kwfile_alloc(PATH_MAX);
+	size_t len = strlen(prefix);
+	long rc;
+
+	if (!w)
+		return -ENOMEM;
+	rc = kwfile_dirname(dir, w);
+	if (rc > 0) {
+		bool slash = rc > 1 && len && prefix[len - 1] != '/';
+
+		rc += len + slash;
+		if (rc > PATH_MAX)
+			rc = -ENAMETOOLONG;
+		else if (rc > size)
+			rc = -ERANGE;
+		else if (copy_to_user(buf, prefix, len) ||
+			 (slash && put_user('/', buf + len)) ||
+			 copy_to_user(buf + len + slash, w->data, rc - len - slash))
+			rc = -EFAULT;
+	}
+	kwfile_put(w);
+	return rc;
+}
+
+static struct dentry *kwfile_unsupported(struct inode *dir, struct dentry *dentry,
+					 unsigned int flags)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+/* Unsupported metadata operations must not mutate the placeholder
+ * inode when the path ends exactly at a mount root (e.g. utimensat).
+ */
+static int kwfile_root_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+			       struct iattr *attr)
+{
+	return -EOPNOTSUPP;
+}
+
+static const struct inode_operations kwfile_root_ops = {
+	.lookup = kwfile_unsupported,
+	.setattr = kwfile_root_setattr,
+};
+
+static int kwfile_fill_super(struct super_block *sb, struct fs_context *fc)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_OPEN,
+		.flags = UK_FILE_DIRECTORY,
+		.target[0].target_kind = UK_HOST_FILE_TARGET_EXPORT,
+	};
+	const char *id = fc->source;
+	struct inode *inode;
+	struct file *file;
+
+	if (!id || strncmp(id, "kwfile:", 7) || !isdigit(id[7]) ||
+	    kstrtou64(id + 7, 10, &req.target[0].token) || !req.target[0].token)
+		return -EINVAL;
+	file = kwfile_acquire(&req, O_RDONLY | O_DIRECTORY, NULL, NULL);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	sb->s_fs_info = file;
+	sb->s_magic = 0x4b574653;
+	set_default_d_op(sb, &kwfile_dops);
+	if (((struct kwfile *)file->private_data)->read_only)
+		sb->s_flags |= SB_RDONLY;
+	inode = new_inode(sb);
+	if (!inode)
+		return -ENOMEM;
+	inode->i_ino = 1;
+	inode->i_mode = S_IFDIR | 0555;
+	inode->i_op = &kwfile_root_ops;
+	inode->i_flags |= S_NOATIME;
+	simple_inode_init_ts(inode);
+	set_nlink(inode, 2);
+	sb->s_root = d_make_root(inode);
+	return sb->s_root ? 0 : -ENOMEM;
+}
+
+static void kwfile_kill_sb(struct super_block *sb)
+{
+	struct file *file = sb->s_fs_info;
+
+	kill_anon_super(sb);
+	if (file)
+		fput(file);
+}
+
+static int kwfile_get_tree(struct fs_context *fc)
+{
+	return get_tree_nodev(fc, kwfile_fill_super);
+}
+
+static const struct fs_context_operations kwfile_context_ops = {
+	.get_tree = kwfile_get_tree,
+};
+
+static int kwfile_context(struct fs_context *fc)
+{
+	fc->ops = &kwfile_context_ops;
+	return 0;
+}
+
+static struct file_system_type kwfilefs = {
+	.name = "kwfilefs",
+	.init_fs_context = kwfile_context,
+	.kill_sb = kwfile_kill_sb,
+};
+
+static int kwfile_reboot(struct notifier_block *nb, unsigned long code, void *data)
+{
+	struct kwfile_wait *w;
+	struct hlist_node *tmp;
+	int bucket;
+
+	spin_lock(&kwfile_lock);
+	WRITE_ONCE(kwfile_stopping, true);
+	spin_unlock(&kwfile_lock);
+	kwfile_wake_submitters();
+	disable_irq(WASM_IRQ_FILE);
+	cancel_work_sync(&kwfile_work);
+	kwfile_free_ids();
+
+	spin_lock(&kwfile_lock);
+	hash_for_each_safe(kwfile_pending, bucket, tmp, w, link) {
+		hash_del(&w->link);
+		w->reply.result = -ESHUTDOWN;
+		complete(&w->done);
+		/*
+		 * Shutdown is not an I/O completion. Keep the table ref
+		 * for shared buffers until the arena itself goes away.
+		 * A late worker may still be using these pages.
+		 */
+		if (!w->io)
+			kwfile_put(w);
+	}
+	spin_unlock(&kwfile_lock);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block kwfile_reboot_nb = {
+	.notifier_call = kwfile_reboot,
+};
+
+static int __init kwfile_init(void)
+{
+	struct uk_host_file_req req = { .action = UK_FILE_RING };
+
+	static_assert(WASM_IRQ_FILE == UK_IRQ_FILE);
+	if (!uk_host_file_enabled())
+		return 0;
+	kwfile_status = request_irq(WASM_IRQ_FILE, kwfile_irq, 0, "kwfile", NULL);
+	if (!kwfile_status) {
+		kwfile_status = register_reboot_notifier(&kwfile_reboot_nb);
+		if (!kwfile_status) {
+			kwfile_ring.state.armed = 1;
+			req.len = sizeof(kwfile_ring);
+			req.data_gpa = uk_ptr_to_gpa(&kwfile_ring, req.len);
+			kwfile_status = uk_host_file(&req);
+			if (!kwfile_status)
+				kwfile_status = register_filesystem(&kwfilefs);
+			if (!kwfile_status)
+				return 0;
+			unregister_reboot_notifier(&kwfile_reboot_nb);
+		}
+		free_irq(WASM_IRQ_FILE, NULL);
+	}
+	return 0;
+}
+late_initcall(kwfile_init);

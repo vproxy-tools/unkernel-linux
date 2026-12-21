@@ -44,6 +44,7 @@
 #include <asm/runtime-const.h>
 
 #include "internal.h"
+#include "kwfile.h"
 #include "mount.h"
 
 /* [Feb-1997 T. Schoebel-Theuer]
@@ -154,6 +155,13 @@ static inline void free_filename(struct filename *p)
 
 static inline void initname(struct filename *name)
 {
+#ifdef CONFIG_KW_NATIVE
+	name->kw_dir = NULL;
+	name->kw_root = (struct path){};
+	name->kw_path = NULL;
+	name->kw_start = NULL;
+	name->kw_active = name->kw_links = false;
+#endif
 	name->aname = NULL;
 	name->refcnt = 1;
 }
@@ -306,6 +314,15 @@ void putname(struct filename *name)
 		return;
 	}
 
+#ifdef CONFIG_KW_NATIVE
+	if (name->kw_start)
+		fput(name->kw_start);
+	if (name->kw_dir)
+		fput(name->kw_dir);
+	if (name->kw_root.mnt)
+		path_put(&name->kw_root);
+	kfree(name->kw_path);
+#endif
 	if (unlikely(name->name != name->iname))
 		kfree(name->name);
 	free_filename(name);
@@ -743,6 +760,9 @@ struct nameidata {
 	} *stack, internal[EMBEDDED_LEVELS];
 	struct filename	*name;
 	const char *pathname;
+#ifdef CONFIG_KW_NATIVE
+	char *kw_suffix;
+#endif
 	struct nameidata *saved;
 	unsigned	root_seq;
 	int		dfd;
@@ -761,6 +781,9 @@ static void __set_nameidata(struct nameidata *p, int dfd, struct filename *name)
 	p->depth = 0;
 	p->dfd = dfd;
 	p->name = name;
+#ifdef CONFIG_KW_NATIVE
+	p->kw_suffix = NULL;
+#endif
 	p->pathname = likely(name) ? name->name : "";
 	p->path.mnt = NULL;
 	p->path.dentry = NULL;
@@ -785,6 +808,9 @@ static void restore_nameidata(void)
 	struct nameidata *now = current->nameidata, *old = now->saved;
 
 	current->nameidata = old;
+#ifdef CONFIG_KW_NATIVE
+	kfree(now->kw_suffix);
+#endif
 	if (old)
 		old->total_link_count = now->total_link_count;
 	if (now->stack != now->internal)
@@ -2575,6 +2601,85 @@ static inline const char *hash_name(struct nameidata *nd, const char *name, unsi
  * Returns 0 and nd will have valid dentry and mnt on success.
  * Returns error and drops reference to input namei data on failure.
  */
+static int kwfile_boundary(struct nameidata *nd, const char **path, int *depth)
+{
+#ifdef CONFIG_KW_NATIVE
+	struct filename *name = nd->name;
+	const char *s = path ? *path : ".";
+	int rc;
+
+	if (!name || !name->kw_active || !kwfile_mount(&nd->path))
+		return 0;
+	if (nd->flags & LOOKUP_CACHED)
+		return -EAGAIN;
+	if (nd->flags & LOOKUP_IS_SCOPED)
+		return -EOPNOTSUPP;
+	if (nd->flags & LOOKUP_RCU && !try_to_unlazy(nd))
+		return -ECHILD;
+
+	/* The suffix can span the link body and several caller paths.
+	 * Copy it before terminate_walk releases the saved symlinks.
+	 */
+	if (depth && *depth) {
+		char *suffix = kmalloc(PATH_MAX, GFP_KERNEL);
+
+		if (!suffix)
+			return -ENOMEM;
+		if (strscpy(suffix, s, PATH_MAX) < 0)
+			goto too_long;
+		while (*depth) {
+			const char *rest = nd->stack[--*depth].name;
+
+			if (strlcat(suffix, "/", PATH_MAX) >= PATH_MAX ||
+			    strlcat(suffix, rest, PATH_MAX) >= PATH_MAX)
+				goto too_long;
+		}
+		kfree(nd->kw_suffix);
+		s = nd->kw_suffix = suffix;
+		goto joined;
+too_long:
+		kfree(suffix);
+		return -ENAMETOOLONG;
+	}
+joined:
+	for (;;) {
+		char *expanded = NULL;
+
+		rc = kwfile_resolve(name, &nd->path, &s, nd->flags & LOOKUP_FOLLOW,
+				    &expanded);
+		if (!expanded)
+			break;
+		kfree(nd->kw_suffix);
+		s = nd->kw_suffix = expanded;
+		if (nd->total_link_count++ >= MAXSYMLINKS ||
+		    nd->flags & LOOKUP_NO_SYMLINKS || nd->path.mnt->mnt_flags & MNT_NOSYMFOLLOW)
+			return -ELOOP;
+		if (*s == '/') {
+			/* An absolute link starts at the guest root, including
+			 * when that root is itself an exported directory.
+			 */
+			fput(name->kw_dir);
+			name->kw_dir = NULL;
+			rc = nd_jump_root(nd);
+			if (rc)
+				return rc;
+			while (*s == '/')
+				s++;
+			if (!*s)
+				s = ".";
+			/* Recheck search permission and the idmap at the new root. */
+			*path = s;
+			return 2;
+		}
+	}
+	if (!rc && path)
+		*path = s;
+	return rc;
+#else
+	return 0;
+#endif
+}
+
 static int link_path_walk(const char *name, struct nameidata *nd)
 {
 	int depth = 0; // depth <= nd->depth
@@ -2605,6 +2710,11 @@ static int link_path_walk(const char *name, struct nameidata *nd)
 		if (unlikely(err))
 			return err;
 
+		err = kwfile_boundary(nd, &name, &depth);
+		if (err == 2)
+			continue;
+		if (err)
+			return err;
 		nd->last.name = name;
 		name = hash_name(nd, name, &lastword);
 
@@ -2679,6 +2789,27 @@ static const char *path_init(struct nameidata *nd, unsigned flags)
 	int error;
 	const char *s = nd->pathname;
 
+#ifdef CONFIG_KW_NATIVE
+	/* An ESTALE retry must not use a temporary CHDIR token as the
+	 * original dirfd. Restore the pinned fd, or take a new pwd
+	 * snapshot below. Do this before entering the RCU read section.
+	 */
+	if (nd->name && nd->name->kw_active) {
+		struct filename *name = nd->name;
+
+		if (name->kw_dir != name->kw_start) {
+			if (name->kw_dir)
+				fput(name->kw_dir);
+			name->kw_dir = name->kw_start ? get_file(name->kw_start) : NULL;
+		}
+		if (name->kw_path) {
+			kfree(name->kw_path);
+			name->kw_path = NULL;
+			path_put(&name->kw_root);
+			name->kw_root = (struct path){};
+		}
+	}
+#endif
 	/* LOOKUP_CACHED requires RCU, ask caller to retry */
 	if (unlikely((flags & (LOOKUP_RCU | LOOKUP_CACHED)) == LOOKUP_CACHED))
 		return ERR_PTR(-EAGAIN);
@@ -2735,13 +2866,33 @@ static const char *path_init(struct nameidata *nd, unsigned flags)
 				nd->inode = nd->path.dentry->d_inode;
 				nd->seq = __read_seqcount_begin(&nd->path.dentry->d_seq);
 			} while (read_seqretry(&fs->seq, seq));
+#ifdef CONFIG_KW_NATIVE
+			if (nd->name && nd->name->kw_active && kwfile_mount(&nd->path))
+				return ERR_PTR(-ECHILD);
+#endif
 		} else {
+#ifdef CONFIG_KW_NATIVE
+			struct fs_struct *fs = current->fs;
+
+			read_seqlock_excl(&fs->seq);
+			nd->path = fs->pwd;
+			path_get(&nd->path);
+			if (nd->name && nd->name->kw_active && fs->kw_pwd)
+				nd->name->kw_dir = get_file(fs->kw_pwd);
+			read_sequnlock_excl(&fs->seq);
+#else
 			get_fs_pwd(current->fs, &nd->path);
+#endif
 			nd->inode = nd->path.dentry->d_inode;
 		}
 	} else {
 		/* Caller must check execute permissions on the starting path component */
+#ifdef CONFIG_KW_NATIVE
+		struct file *dir = nd->name ? nd->name->kw_dir : NULL;
+		CLASS_INIT(fd_raw, f, dir ? BORROWED_FD(dir) : fdget_raw(nd->dfd));
+#else
 		CLASS(fd_raw, f)(nd->dfd);
+#endif
 		struct dentry *dentry;
 
 		if (fd_empty(f))
@@ -2753,12 +2904,17 @@ static const char *path_init(struct nameidata *nd, unsigned flags)
 				return ERR_PTR(-ENOENT);
 		}
 
-		dentry = fd_file(f)->f_path.dentry;
-
-		if (*s && unlikely(!d_can_lookup(dentry)))
-			return ERR_PTR(-ENOTDIR);
-
 		nd->path = fd_file(f)->f_path;
+#ifdef CONFIG_KW_NATIVE
+		if (dir && nd->name->kw_active && kwfile_is_host(dir))
+			nd->path = *kwfile_root(dir);
+#endif
+		dentry = nd->path.dentry;
+		if (*s && unlikely(!d_can_lookup(dentry))) {
+			nd->path.mnt = NULL;
+			nd->path.dentry = NULL;
+			return ERR_PTR(-ENOTDIR);
+		}
 		if (flags & LOOKUP_RCU) {
 			nd->inode = nd->path.dentry->d_inode;
 			nd->seq = read_seqcount_begin(&nd->path.dentry->d_seq);
@@ -2819,6 +2975,8 @@ static int path_lookupat(struct nameidata *nd, unsigned flags, struct path *path
 	if (!err)
 		err = complete_walk(nd);
 
+	if (!err)
+		err = kwfile_boundary(nd, NULL, NULL);
 	if (!err && nd->flags & LOOKUP_DIRECTORY)
 		if (!d_can_lookup(nd->path.dentry))
 			err = -ENOTDIR;
@@ -2858,6 +3016,14 @@ static int path_parentat(struct nameidata *nd, unsigned flags,
 {
 	const char *s = path_init(nd, flags);
 	int err = link_path_walk(s, nd);
+#ifdef CONFIG_KW_NATIVE
+	if (err == 1) {
+		nd->last = (struct qstr)QSTR_INIT(nd->name->kw_path,
+						    strlen(nd->name->kw_path));
+		nd->last_type = LAST_NORM;
+		err = 0;
+	}
+#endif
 	if (!err)
 		err = complete_walk(nd);
 	if (!err) {
@@ -4996,6 +5162,8 @@ static struct file *path_openat(struct nameidata *nd,
 		       (s = open_last_lookups(nd, file, op)) != NULL)
 			;
 		if (!error)
+			error = kwfile_boundary(nd, NULL, NULL);
+		if (!error)
 			error = do_open(nd, file, op);
 		terminate_walk(nd);
 	}
@@ -5006,6 +5174,10 @@ static struct file *path_openat(struct nameidata *nd,
 		error = -EINVAL;
 	}
 	fput_close(file);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1 && nd->name && nd->name->kw_path)
+		return NULL; /* the syscall completes the captured open */
+#endif
 	if (error == -EOPENSTALE) {
 		if (flags & LOOKUP_RCU)
 			error = -ECHILD;
@@ -5072,6 +5244,12 @@ static struct dentry *filename_create(int dfd, struct filename *name,
 	error = filename_parentat(dfd, name, reval_flag, path, &last, &type);
 	if (error)
 		return ERR_PTR(error);
+#ifdef CONFIG_KW_NATIVE
+	if (name->kw_path) {
+		path_put(path);
+		return NULL;
+	}
+#endif
 
 	/*
 	 * Yucky last component or no last component at all?
@@ -5346,6 +5524,10 @@ SYSCALL_DEFINE4(mknodat, int, dfd, const char __user *, filename, umode_t, mode,
 		unsigned int, dev)
 {
 	CLASS(filename, name)(filename);
+	int rc = kwfile_reject(dfd, name);
+
+	if (rc)
+		return rc;
 	return filename_mknodat(dfd, name, mode, dev);
 }
 
@@ -5435,6 +5617,14 @@ retry:
 	dentry = filename_create(dfd, name, &path, lookup_flags);
 	if (IS_ERR(dentry))
 		return PTR_ERR(dentry);
+#ifdef CONFIG_KW_NATIVE
+	if (!dentry) {
+		error = kwfile_mkdir(name, mode);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 
 	error = security_path_mkdir(&path, dentry,
 			mode_strip_umask(path.dentry->d_inode, mode));
@@ -5460,6 +5650,12 @@ retry:
 SYSCALL_DEFINE3(mkdirat, int, dfd, const char __user *, pathname, umode_t, mode)
 {
 	CLASS(filename, name)(pathname);
+#ifdef CONFIG_KW_NATIVE
+	int rc = kwfile_route(dfd, name, false);
+
+	if (rc)
+		return rc;
+#endif
 	return filename_mkdirat(dfd, name, mode);
 }
 
@@ -5542,6 +5738,15 @@ retry:
 	error = filename_parentat(dfd, name, lookup_flags, &path, &last, &type);
 	if (error)
 		return error;
+#ifdef CONFIG_KW_NATIVE
+	if (name->kw_path) {
+		path_put(&path);
+		error = kwfile_unlink(name, AT_REMOVEDIR);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 
 	switch (type) {
 	case LAST_NORM:
@@ -5687,6 +5892,15 @@ retry:
 	error = filename_parentat(dfd, name, lookup_flags, &path, &last, &type);
 	if (error)
 		return error;
+#ifdef CONFIG_KW_NATIVE
+	if (name->kw_path) {
+		path_put(&path);
+		error = kwfile_unlink(name, 0);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 
 	error = -EISDIR;
 	if (type != LAST_NORM)
@@ -5742,6 +5956,12 @@ SYSCALL_DEFINE3(unlinkat, int, dfd, const char __user *, pathname, int, flag)
 		return -EINVAL;
 
 	CLASS(filename, name)(pathname);
+#ifdef CONFIG_KW_NATIVE
+	int rc = kwfile_route(dfd, name, false);
+
+	if (rc)
+		return rc;
+#endif
 	if (flag & AT_REMOVEDIR)
 		return filename_rmdir(dfd, name);
 	return filename_unlinkat(dfd, name);
@@ -5813,6 +6033,14 @@ retry:
 	if (IS_ERR(dentry))
 		return PTR_ERR(dentry);
 
+#ifdef CONFIG_KW_NATIVE
+	if (!dentry) {
+		error = kwfile_symlink(to, from->name);
+		if (kwfile_retry(to, error))
+			goto retry;
+		return error;
+	}
+#endif
 	error = security_path_symlink(&path, dentry, from->name);
 	if (!error)
 		error = vfs_symlink(mnt_idmap(path.mnt), path.dentry->d_inode,
@@ -5835,6 +6063,10 @@ SYSCALL_DEFINE3(symlinkat, const char __user *, oldname,
 {
 	CLASS(filename, old)(oldname);
 	CLASS(filename, new)(newname);
+	int rc = kwfile_route(newdfd, new, false);
+
+	if (rc)
+		return rc;
 	return filename_symlinkat(old, newdfd, new);
 }
 
@@ -6015,6 +6247,12 @@ SYSCALL_DEFINE5(linkat, int, olddfd, const char __user *, oldname,
 {
 	CLASS(filename_uflags, old)(oldname, flags);
 	CLASS(filename, new)(newname);
+#ifdef CONFIG_KW_NATIVE
+	int rc = kwfile_reject(olddfd, old) ?: kwfile_reject(newdfd, new);
+
+	if (rc)
+		return rc;
+#endif
 	return filename_linkat(olddfd, old, newdfd, new, flags);
 }
 
@@ -6243,6 +6481,17 @@ out:
 }
 EXPORT_SYMBOL(vfs_rename);
 
+static int check_rename_flags(unsigned int flags)
+{
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
+		return -EINVAL;
+
+	if ((flags & (RENAME_NOREPLACE | RENAME_WHITEOUT)) &&
+	    (flags & RENAME_EXCHANGE))
+		return -EINVAL;
+	return 0;
+}
+
 int filename_renameat2(int olddfd, struct filename *from,
 		       int newdfd, struct filename *to, unsigned int flags)
 {
@@ -6255,12 +6504,9 @@ int filename_renameat2(int olddfd, struct filename *from,
 	bool should_retry = false;
 	int error;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
-		return -EINVAL;
-
-	if ((flags & (RENAME_NOREPLACE | RENAME_WHITEOUT)) &&
-	    (flags & RENAME_EXCHANGE))
-		return -EINVAL;
+	error = check_rename_flags(flags);
+	if (error)
+		return error;
 
 retry:
 	error = filename_parentat(olddfd, from, lookup_flags, &old_path,
@@ -6276,6 +6522,19 @@ retry:
 	error = -EXDEV;
 	if (old_path.mnt != new_path.mnt)
 		goto exit2;
+#ifdef CONFIG_KW_NATIVE
+	if (from->kw_path || to->kw_path) {
+		if (from->kw_path && to->kw_path)
+			error = kwfile_rename(from, to, flags);
+		path_put(&new_path);
+		path_put(&old_path);
+		if (error == -ELOOP && (!from->kw_links || !to->kw_links)) {
+			from->kw_links = to->kw_links = true;
+			goto retry;
+		}
+		return error;
+	}
+#endif
 
 	error = -EBUSY;
 	if (old_type != LAST_NORM)
@@ -6346,20 +6605,33 @@ exit1:
 	return error;
 }
 
-SYSCALL_DEFINE5(renameat2, int, olddfd, const char __user *, oldname,
-		int, newdfd, const char __user *, newname, unsigned int, flags)
+static int do_renameat2(int olddfd, const char __user *oldname, int newdfd,
+			const char __user *newname, unsigned int flags)
 {
 	CLASS(filename, old)(oldname);
 	CLASS(filename, new)(newname);
+#ifdef CONFIG_KW_NATIVE
+	int rc = check_rename_flags(flags);
+
+	if (rc)
+		return rc;
+	rc = kwfile_route(olddfd, old, false) ?: kwfile_route(newdfd, new, false);
+	if (rc)
+		return rc;
+#endif
 	return filename_renameat2(olddfd, old, newdfd, new, flags);
+}
+
+SYSCALL_DEFINE5(renameat2, int, olddfd, const char __user *, oldname,
+		int, newdfd, const char __user *, newname, unsigned int, flags)
+{
+	return do_renameat2(olddfd, oldname, newdfd, newname, flags);
 }
 
 SYSCALL_DEFINE4(renameat, int, olddfd, const char __user *, oldname,
 		int, newdfd, const char __user *, newname)
 {
-	CLASS(filename, old)(oldname);
-	CLASS(filename, new)(newname);
-	return filename_renameat2(olddfd, old, newdfd, new, 0);
+	return do_renameat2(olddfd, oldname, newdfd, newname, 0);
 }
 
 SYSCALL_DEFINE2(rename, const char __user *, oldname, const char __user *, newname)

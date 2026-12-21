@@ -68,6 +68,7 @@
 #include <trace/events/filelock.h>
 
 #include <linux/uaccess.h>
+#include "kwfile.h"
 
 static struct file_lock *file_lock(struct file_lock_core *flc)
 {
@@ -2302,6 +2303,8 @@ SYSCALL_DEFINE2(flock, unsigned int, fd, unsigned int, cmd)
 	CLASS(fd, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
+	if (kwfile_is_host(fd_file(f)))
+		return -EOPNOTSUPP;
 
 	if (type != F_UNLCK && !(fd_file(f)->f_mode & (FMODE_READ | FMODE_WRITE)))
 		return -EBADF;

@@ -3,12 +3,14 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/fs.h>
+#include <linux/file.h>
 #include <linux/path.h>
 #include <linux/slab.h>
 #include <linux/fs_struct.h>
 #include <linux/init_task.h>
 #include "internal.h"
 #include "mount.h"
+#include "kwfile.h"
 
 /*
  * Replace the fs->{rootmnt,root} with {mnt,dentry}. Put the old values.
@@ -31,16 +33,36 @@ void set_fs_root(struct fs_struct *fs, const struct path *path)
  * Replace the fs->{pwdmnt,pwd} with {mnt,dentry}. Put the old values.
  * It can block.
  */
+#ifdef CONFIG_KW_NATIVE
 void set_fs_pwd(struct fs_struct *fs, const struct path *path)
 {
+	kwfile_set_pwd(fs, path, NULL);
+}
+
+void kwfile_set_pwd(struct fs_struct *fs, const struct path *path, struct file *dir)
+#else
+void set_fs_pwd(struct fs_struct *fs, const struct path *path)
+#endif
+{
 	struct path old_pwd;
+#ifdef CONFIG_KW_NATIVE
+	struct file *old;
+#endif
 
 	path_get(path);
 	write_seqlock(&fs->seq);
 	old_pwd = fs->pwd;
 	fs->pwd = *path;
+#ifdef CONFIG_KW_NATIVE
+	old = fs->kw_pwd;
+	fs->kw_pwd = dir;
+#endif
 	write_sequnlock(&fs->seq);
 
+#ifdef CONFIG_KW_NATIVE
+	if (old)
+		fput(old);
+#endif
 	if (old_pwd.dentry)
 		path_put(&old_pwd);
 }
@@ -88,6 +110,10 @@ void free_fs_struct(struct fs_struct *fs)
 {
 	path_put(&fs->root);
 	path_put(&fs->pwd);
+#ifdef CONFIG_KW_NATIVE
+	if (fs->kw_pwd)
+		fput(fs->kw_pwd);
+#endif
 	kmem_cache_free(fs_cachep, fs);
 }
 
@@ -122,6 +148,9 @@ struct fs_struct *copy_fs_struct(struct fs_struct *old)
 		read_seqlock_excl(&old->seq);
 		fs->root = old->root;
 		path_get(&fs->root);
+#ifdef CONFIG_KW_NATIVE
+		fs->kw_pwd = old->kw_pwd ? get_file(old->kw_pwd) : NULL;
+#endif
 		fs->pwd = old->pwd;
 		path_get(&fs->pwd);
 		read_sequnlock_excl(&old->seq);

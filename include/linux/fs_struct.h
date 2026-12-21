@@ -14,6 +14,9 @@ struct fs_struct {
 	int umask;
 	int in_exec;
 	struct path root, pwd;
+#ifdef CONFIG_KW_NATIVE
+	struct file *kw_pwd;	/* subdirectory of a kwfilefs pwd */
+#endif
 } __randomize_layout;
 
 extern struct kmem_cache *fs_cachep;

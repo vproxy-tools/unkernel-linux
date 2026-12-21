@@ -6,6 +6,15 @@
 #include <linux/bug.h>
 #include <asm/page.h>
 
+#define WASM_IRQ_SOCK	15	/* Native host socket completions */
+
+#define WASM_IRQ_FILE	16	/* Native host file completions */
+
+struct uk_host_file_req;
+bool uk_host_file_enabled(void);
+bool uk_host_wide_ino(void);
+s64 uk_host_file(struct uk_host_file_req *req);
+
 struct task_struct;
 struct uk_yield_req;
 struct uk_host_socket_req;
