@@ -99,6 +99,7 @@
 #include <net/cls_cgroup.h>
 
 #include <net/sock.h>
+#include <net/af_unix.h>
 #include "kwsock.h"
 #include <linux/netfilter.h>
 
@@ -2033,14 +2034,12 @@ SYSCALL_DEFINE2(listen, int, fd, int, backlog)
 	return __sys_listen(fd, backlog);
 }
 
-struct file *do_accept(struct file *file, struct proto_accept_arg *arg,
-		       struct sockaddr __user *upeer_sockaddr,
-		       int __user *upeer_addrlen, int flags)
+struct file *do_accept_kernel(struct file *file, struct proto_accept_arg *arg,
+			      struct sockaddr_storage *address, int *addrlen, int flags)
 {
 	struct socket *sock, *newsock;
 	struct file *newfile;
 	int err, len;
-	struct sockaddr_storage address;
 	const struct proto_ops *ops;
 
 	sock = sock_from_file(file);
@@ -2074,16 +2073,13 @@ struct file *do_accept(struct file *file, struct proto_accept_arg *arg,
 	if (err < 0)
 		goto out_fd;
 
-	if (upeer_sockaddr) {
-		len = ops->getname(newsock, (struct sockaddr *)&address, 2);
+	if (address) {
+		len = ops->getname(newsock, (struct sockaddr *)address, 2);
 		if (len < 0) {
 			err = -ECONNABORTED;
 			goto out_fd;
 		}
-		err = move_addr_to_user(&address,
-					len, upeer_sockaddr, upeer_addrlen);
-		if (err < 0)
-			goto out_fd;
+		*addrlen = len;
 	}
 
 	/* File flags are not inherited via accept() unlike another OSes. */
@@ -2091,6 +2087,30 @@ struct file *do_accept(struct file *file, struct proto_accept_arg *arg,
 out_fd:
 	fput(newfile);
 	return ERR_PTR(err);
+}
+
+struct file *do_accept(struct file *file, struct proto_accept_arg *arg,
+		       struct sockaddr __user *upeer_sockaddr,
+		       int __user *upeer_addrlen, int flags)
+{
+	struct sockaddr_storage address;
+	struct file *newfile;
+	int addrlen;
+	int err;
+
+	newfile = do_accept_kernel(file, arg, upeer_sockaddr ? &address : NULL,
+				   &addrlen, flags);
+	if (IS_ERR(newfile))
+		return newfile;
+	if (upeer_sockaddr) {
+		err = move_addr_to_user(&address, addrlen,
+					upeer_sockaddr, upeer_addrlen);
+		if (err) {
+			fput(newfile);
+			return ERR_PTR(err);
+		}
+	}
+	return newfile;
 }
 
 static int __sys_accept4_file(struct file *file, struct sockaddr __user *upeer_sockaddr,
@@ -2451,7 +2471,7 @@ INDIRECT_CALLABLE_DECLARE(bool tcp_bpf_bypass_getsockopt(int level,
  * It is important to remember that both iov points to the same data, but,
  * .iter_in is read-only and .iter_out is write-only by the protocol callbacks
  */
-static int sockptr_to_sockopt(sockopt_t *opt, sockptr_t optval,
+int sockptr_to_sockopt(sockopt_t *opt, sockptr_t optval,
 			      sockptr_t optlen, struct kvec *kvec)
 {
 	int koptlen;
@@ -2501,6 +2521,8 @@ int do_sock_getsockopt(struct socket *sock, bool compat, int level,
 #endif
 	if (level == SOL_SOCKET) {
 		err = sk_getsockopt(sock->sk, level, optname, optval, optlen);
+	} else if (ops->getsockopt_sockptr) {
+		err = ops->getsockopt_sockptr(sock, level, optname, optval, optlen);
 	} else if (ops->getsockopt_iter) {
 		err = sockptr_to_sockopt(&opt, optval, optlen, &kvec);
 		if (err)
@@ -2533,6 +2555,28 @@ int do_sock_getsockopt(struct socket *sock, bool compat, int level,
 	return err;
 }
 EXPORT_SYMBOL(do_sock_getsockopt);
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_sock_ioctl(struct socket *sock, unsigned int cmd, int *value)
+{
+	const struct proto *prot;
+
+	if (cmd != FIONREAD)
+		return -ENOIOCTLCMD;
+#if defined(CONFIG_UNIX)
+	if (sock->sk->sk_family == AF_UNIX)
+		return uk_native_unix_ioctl(sock, cmd, value);
+#endif
+#if defined(CONFIG_INET)
+	if (kwsock_is_host(READ_ONCE(sock->ops)))
+		return kwsock_readable_bytes(sock, value);
+#endif
+	prot = READ_ONCE(sock->sk->sk_prot);
+	if (!prot->ioctl)
+		return -ENOIOCTLCMD;
+	return prot->ioctl(sock->sk, cmd, value);
+}
+#endif
 
 /*
  *	Get a socket option. Because we don't know the option lengths we have

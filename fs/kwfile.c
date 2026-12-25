@@ -217,6 +217,8 @@ struct kwfile {
 static const struct file_operations kwfile_ops;
 static int kwfile_modify(struct uk_host_file_req *req, struct filename *name,
 			 struct file *file);
+static int kwfile_modify_reply(struct uk_host_file_req *req, struct filename *name,
+			       struct file *file, struct uk_file_completion *reply);
 static const struct file_operations kwfile_dir_ops;
 
 bool kwfile_is_host(struct file *file)
@@ -563,6 +565,20 @@ int kwfile_stat(struct filename *name, struct file *file, int flags, struct ksta
 	return rc;
 }
 
+int kwfile_fionread(struct file *file, int *value)
+{
+	struct kstat st;
+	int rc;
+
+	if (file->f_op != &kwfile_ops)
+		return -ENOTTY;
+	rc = kwfile_stat(NULL, file, 0, &st);
+	if (rc)
+		return rc;
+	*value = st.size - file->f_pos;
+	return 0;
+}
+
 int kwfile_chmod(struct filename *name, struct file *file, umode_t mode, int flags)
 {
 	struct uk_host_file_req req = {
@@ -638,7 +654,7 @@ static ssize_t kwfile_read_data(struct uk_host_file_req *req, struct kwfile_wait
 	return rc;
 }
 
-int kwfile_readlink(struct filename *name, char __user *buf, int size)
+int kwfile_readlink_kernel(struct filename *name, char *buf, int size)
 {
 	struct uk_host_file_req req = {
 		.op = UK_HOST_FILE_OP_READLINK,
@@ -655,9 +671,23 @@ int kwfile_readlink(struct filename *name, char __user *buf, int size)
 	if (!w)
 		return -ENOMEM;
 	rc = kwfile_read_data(&req, w);
-	if (rc > 0 && copy_to_user(buf, w->data, rc))
-		rc = -EFAULT;
+	if (rc > 0)
+		memcpy(buf, w->data, rc);
 	kwfile_put(w);
+	return rc;
+}
+
+int kwfile_readlink(struct filename *name, char __user *buf, int size)
+{
+	char *page = __getname();
+	int rc;
+
+	if (!page)
+		return -ENOMEM;
+	rc = kwfile_readlink_kernel(name, page, size);
+	if (rc > 0 && copy_to_user(buf, page, rc))
+		rc = -EFAULT;
+	__putname(page);
 	return rc;
 }
 
@@ -704,6 +734,15 @@ static ssize_t kwfile_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	return done ?: rc;
 }
 
+static void kwfile_sigxfsz(void)
+{
+#ifdef CONFIG_KW_NATIVE
+	uk_native_self_signal(SIGXFSZ);
+#else
+	send_sig(SIGXFSZ, current, 0);
+#endif
+}
+
 /* Each accepted submission owns its input until completion. An append
  * is always one host write, including the entire vector.
  */
@@ -717,12 +756,15 @@ static ssize_t kwfile_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	};
 	bool append = iocb->ki_flags & IOCB_APPEND;
 	size_t len = iov_iter_count(from);
+	struct iov_iter original = *from;
+	size_t original_len = len;
+	loff_t allowed = len;
 	ssize_t done = 0, rc = 0;
 	struct kwfile_wait *w;
 
 	if (!len)
 		return 0;
-	if (!is_sync_kiocb(iocb) || !user_backed_iter(from) ||
+	if (!is_sync_kiocb(iocb) || (!user_backed_iter(from) && !iov_iter_is_kvec(from)) ||
 	    (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT | IOCB_ATOMIC)))
 		return -EOPNOTSUPP;
 	if (append) {
@@ -736,6 +778,36 @@ static ssize_t kwfile_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		req.flags |= UK_FILE_SYNC;
 	if (iocb->ki_flags & IOCB_DSYNC)
 		req.flags |= UK_FILE_DSYNC;
+	if (!append) {
+		rc = generic_write_check_limits(iocb->ki_filp, iocb->ki_pos, &allowed);
+		if (rc)
+			return rc;
+		iov_iter_truncate(from, allowed);
+		len = allowed;
+	}
+	{
+		loff_t limit = rlimit(RLIMIT_FSIZE);
+
+		if (limit != RLIM_INFINITY) {
+			req.limit = limit;
+			req.flags |= UK_FILE_LIMIT;
+		}
+	}
+	if (append && (req.flags & UK_FILE_LIMIT)) {
+		struct kstat stat;
+
+		/* Match the VFS error priority when EOF already reached the limit.
+		 * The Host still repeats the check against the actual append. */
+		rc = kwfile_stat(NULL, iocb->ki_filp, 0, &stat);
+		if (rc)
+			return rc;
+		if ((u64)stat.size >= req.limit) {
+			kwfile_sigxfsz();
+			return -EFBIG;
+		}
+		len = min_t(u64, len, req.limit - (u64)stat.size);
+		iov_iter_truncate(from, len);
+	}
 	w = kwfile_alloc_io(&len, append);
 	if (!w)
 		return -ENOMEM;
@@ -743,16 +815,41 @@ static ssize_t kwfile_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		size_t want = min(len, iov_iter_count(from));
 		size_t copied = copy_from_iter(w->io, want, from);
 
-		if (!copied || (append && copied != want)) {
-			iov_iter_revert(from, copied);
+		if (!copied) {
 			rc = -EFAULT;
 			break;
 		}
 		req.offset = iocb->ki_pos;
 		req.len = copied;
+		req.input_len = copied == want ? original_len : copied;
 		rc = kwfile_submit(&req, w);
 		if (!rc)
 			rc = w->reply.result;
+		if (append && (w->reply.flags & UK_FILE_RETRY_INPUT)) {
+			size_t retry_len;
+
+			if (rc != -EAGAIN || done || !(req.flags & UK_FILE_LIMIT) ||
+			    w->reply.end_offset >= req.limit) {
+				rc = -EIO;
+			} else {
+				retry_len = min_t(u64, original_len,
+						  req.limit - w->reply.end_offset);
+				if (retry_len <= len) {
+					rc = -EIO;
+				} else {
+					kwfile_put(w);
+					*from = original;
+					len = retry_len;
+					iov_iter_truncate(from, len);
+					w = kwfile_alloc_io(&len, true);
+					if (!w)
+						return -ENOMEM;
+					continue;
+				}
+			}
+		}
+		if (rc == -EFBIG && (w->reply.flags & UK_FILE_LIMIT_EXCEEDED))
+			kwfile_sigxfsz();
 		if (rc > (ssize_t)copied)
 			rc = -EIO;
 		if (rc <= 0) {
@@ -795,11 +892,21 @@ int kwfile_truncate(struct filename *name, struct file *file, loff_t length)
 		.op = UK_HOST_FILE_OP_TRUNCATE,
 		.offset = length,
 	};
-	kwfile_target(req.target, name, file);
+	loff_t limit = rlimit(RLIMIT_FSIZE);
+	struct uk_file_completion reply = {0};
+	int rc;
 
+	kwfile_target(req.target, name, file);
 	if (length < 0 || (file && !(file->f_mode & FMODE_WRITE)))
 		return -EINVAL;
-	return kwfile_modify(&req, name, file);
+	if (limit != RLIM_INFINITY) {
+		req.limit = limit;
+		req.flags |= UK_FILE_LIMIT;
+	}
+	rc = kwfile_modify_reply(&req, name, file, &reply);
+	if (rc == -EFBIG && (reply.flags & UK_FILE_LIMIT_EXCEEDED))
+		kwfile_sigxfsz();
+	return rc;
 }
 
 static loff_t kwfile_seek(struct file *file, loff_t off, int whence)
@@ -1213,8 +1320,8 @@ scan:
 	return 1;
 }
 
-static int kwfile_modify(struct uk_host_file_req *req, struct filename *name,
-			 struct file *file)
+static int kwfile_modify_reply(struct uk_host_file_req *req, struct filename *name,
+			       struct file *file, struct uk_file_completion *reply)
 {
 	struct vfsmount *mnt = file ? kwfile_root(file)->mnt :
 		(name->kw_root.mnt ?: kwfile_root(name->kw_dir)->mnt);
@@ -1222,9 +1329,15 @@ static int kwfile_modify(struct uk_host_file_req *req, struct filename *name,
 
 	if (rc)
 		return rc;
-	rc = kwfile_call(req, NULL);
+	rc = kwfile_call(req, reply);
 	mnt_drop_write(mnt);
 	return rc;
+}
+
+static int kwfile_modify(struct uk_host_file_req *req, struct filename *name,
+			 struct file *file)
+{
+	return kwfile_modify_reply(req, name, file, NULL);
 }
 
 static void kwfile_creation(struct uk_host_file_req *req, umode_t mode)
@@ -1651,8 +1764,8 @@ int kwfile_access(struct filename *name, int mode, int flags)
 	return kwfile_call(&req, NULL);
 }
 
-long kwfile_getcwd(char __user *buf, unsigned long size, struct file *dir,
-		   const char *prefix)
+long kwfile_getcwd_kernel(char *buf, unsigned long size, struct file *dir,
+			  const char *prefix)
 {
 	struct kwfile_wait *w = kwfile_alloc(PATH_MAX);
 	size_t len = strlen(prefix);
@@ -1663,18 +1776,36 @@ long kwfile_getcwd(char __user *buf, unsigned long size, struct file *dir,
 	rc = kwfile_dirname(dir, w);
 	if (rc > 0) {
 		bool slash = rc > 1 && len && prefix[len - 1] != '/';
+		long total = rc + len + slash;
 
-		rc += len + slash;
-		if (rc > PATH_MAX)
+		if (total > PATH_MAX)
 			rc = -ENAMETOOLONG;
-		else if (rc > size)
+		else if (total > size)
 			rc = -ERANGE;
-		else if (copy_to_user(buf, prefix, len) ||
-			 (slash && put_user('/', buf + len)) ||
-			 copy_to_user(buf + len + slash, w->data, rc - len - slash))
-			rc = -EFAULT;
+		else {
+			memcpy(buf, prefix, len);
+			if (slash)
+				buf[len] = '/';
+			memcpy(buf + len + slash, w->data, rc);
+			rc = total;
+		}
 	}
 	kwfile_put(w);
+	return rc;
+}
+
+long kwfile_getcwd(char __user *buf, unsigned long size, struct file *dir,
+		   const char *prefix)
+{
+	char *page = __getname();
+	long rc;
+
+	if (!page)
+		return -ENOMEM;
+	rc = kwfile_getcwd_kernel(page, PATH_MAX, dir, prefix);
+	if (rc > 0 && (rc > size || copy_to_user(buf, page, rc)))
+		rc = rc > size ? -ERANGE : -EFAULT;
+	__putname(page);
 	return rc;
 }
 

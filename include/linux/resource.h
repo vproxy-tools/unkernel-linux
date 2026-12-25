@@ -9,4 +9,9 @@ struct task_struct;
 
 void getrusage(struct task_struct *p, int who, struct rusage *ru);
 
+#ifdef CONFIG_KW_NATIVE
+int uk_native_prlimit(unsigned int resource, const struct rlimit *new_rlim,
+		      struct rlimit *old_rlim);
+#endif
+
 #endif

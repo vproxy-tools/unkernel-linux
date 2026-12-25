@@ -38,4 +38,8 @@ static inline struct new_utsname *init_utsname(void)
 
 extern struct rw_semaphore uts_sem;
 
+#ifdef CONFIG_KW_NATIVE
+int uk_native_uname(struct new_utsname *out);
+#endif
+
 #endif /* _LINUX_UTSNAME_H */

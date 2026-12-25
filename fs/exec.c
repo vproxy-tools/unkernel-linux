@@ -46,6 +46,7 @@
 #include <linux/spinlock.h>
 #include <linux/key.h>
 #include <linux/personality.h>
+#include <asm/native.h>
 #include <linux/binfmts.h>
 #include <linux/utsname.h>
 #include <linux/pid_namespace.h>
@@ -2005,23 +2006,25 @@ static int do_execveat_common(int fd, struct filename *filename,
 	return bprm_execve(bprm);
 }
 
-int kernel_execve(const char *kernel_filename,
-		  const char *const *argv, const char *const *envp)
+static int do_execveat_kernel(int fd, struct filename *filename,
+			      const char *const *argv, const char *const *envp, int flags)
 {
 	int retval;
+
+	if ((current->flags & PF_NPROC_EXCEEDED) &&
+	    is_rlimit_overlimit(current_ucounts(), UCOUNT_RLIMIT_NPROC, rlimit(RLIMIT_NPROC)))
+		return -EAGAIN;
+	current->flags &= ~PF_NPROC_EXCEEDED;
 
 	/* It is non-sense for kernel threads to call execve */
 	if (WARN_ON_ONCE(current->flags & PF_KTHREAD))
 		return -EINVAL;
 
-	CLASS(filename_kernel, filename)(kernel_filename);
-	CLASS(bprm, bprm)(AT_FDCWD, filename, 0);
+	CLASS(bprm, bprm)(fd, filename, flags);
 	if (IS_ERR(bprm))
 		return PTR_ERR(bprm);
 
 	retval = count_strings_kernel(argv);
-	if (WARN_ON_ONCE(retval == 0))
-		return -EINVAL;
 	if (retval < 0)
 		return retval;
 	bprm->argc = retval;
@@ -2048,7 +2051,37 @@ int kernel_execve(const char *kernel_filename,
 	if (retval < 0)
 		return retval;
 
+	if (bprm->argc == 0) {
+		retval = copy_string_kernel("", bprm);
+		if (retval < 0)
+			return retval;
+		bprm->argc = 1;
+
+		pr_warn_once("process %s launched %s with NULL argv: empty string added\n",
+			     current->comm, bprm->filename);
+	}
+
 	return bprm_execve(bprm);
+}
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_execveat(int fd, const char *path, const char *const *argv,
+		       const char *const *envp, int flags)
+{
+	CLASS(filename_kernel_uflags, filename)(path, flags);
+	if (IS_ERR(filename))
+		return PTR_ERR(filename);
+
+	return do_execveat_kernel(fd, filename, argv, envp, flags);
+}
+#endif
+
+int kernel_execve(const char *kernel_filename,
+		  const char *const *argv, const char *const *envp)
+{
+	CLASS(filename_kernel, filename)(kernel_filename);
+
+	return do_execveat_kernel(AT_FDCWD, filename, argv, envp, 0);
 }
 
 void set_binfmt(struct linux_binfmt *new)

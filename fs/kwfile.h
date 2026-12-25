@@ -5,6 +5,8 @@
 
 #include <linux/fs.h>
 
+int kwfile_fionread(struct file *file, int *value);
+
 #ifdef CONFIG_KW_NATIVE
 #include <linux/sched.h>
 
@@ -31,6 +33,8 @@ static inline bool kwfile_retry(struct filename *name, long error)
 void kwfile_set_pwd(struct fs_struct *fs, const struct path *path, struct file *dir);
 long kwfile_getcwd(char __user *buf, unsigned long size, struct file *dir,
 		   const char *prefix);
+long kwfile_getcwd_kernel(char *buf, unsigned long size, struct file *dir,
+			  const char *prefix);
 int kwfile_route(int dfd, struct filename *name, bool in_root);
 int kwfile_symlink(struct filename *name, const char *text);
 int kwfile_mkdir(struct filename *name, umode_t mode);
@@ -43,6 +47,7 @@ int kwfile_chmod(struct filename *name, struct file *file, umode_t mode, int fla
 int kwfile_chown(struct filename *name, struct file *file, uid_t user, gid_t group,
 		 int flags);
 int kwfile_readlink(struct filename *name, char __user *buf, int size);
+int kwfile_readlink_kernel(struct filename *name, char *buf, int size);
 int kwfile_truncate(struct filename *name, struct file *file, loff_t length);
 int kwfile_access(struct filename *name, int mode, int flags);
 #else

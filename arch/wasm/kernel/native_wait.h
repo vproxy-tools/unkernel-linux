@@ -12,51 +12,39 @@
  * Runtime library FDs are real Guest anonymous files with default poll
  * readiness (POLLIN | POLLOUT) and epoll EPERM, so no special cases remain.
  */
-static long native_wait_run(struct native_task *n, struct ukn_slot *slot, int nr,
-			    unsigned long a0, unsigned long a1, unsigned long a2,
-			    unsigned long a3, bool *push_meta)
+static int native_wait_deadline(struct ukn_slot *slot, int nr,
+				struct timespec64 *end)
 {
-	struct __kernel_timespec __user *tsp = n->buffer + UKN_DATA_SIZE;
+	struct timespec64 duration = {
+		.tv_sec = READ_ONCE(slot->wait.sec),
+		.tv_nsec = READ_ONCE(slot->wait.nsec),
+	};
 	unsigned int timed = READ_ONCE(slot->wait.timed);
-	bool update = timed && nr != __NR_epoll_pwait2;
-	struct timespec64 duration = {}, start;
-	unsigned long timeout = 0;
-	long ret;
 
 	if (timed > 1)
 		return -EINVAL;
-	if (timed) {
-		duration.tv_sec = READ_ONCE(slot->wait.sec);
-		duration.tv_nsec = READ_ONCE(slot->wait.nsec);
-		if (!timespec64_valid(&duration))
-			return -EINVAL;
-		if (put_timespec64(&duration, tsp))
-			return -EFAULT;
-		timeout = (unsigned long)tsp;
-	}
-	if (update)
-		ktime_get_ts64(&start);
-	if (nr == __NR_ppoll)
-		a2 = timeout;
-	else if (nr == __NR_epoll_pwait2)
-		a3 = timeout;
-	ret = native_syscall6(n, nr, a0, a1, a2, a3, nr == __NR_pselect6 ? timeout : 0, 0);
-	if (update && (ret >= 0 || ret == -EINTR)) {
-		struct timespec64 left;
+	if (!timed)
+		return 0;
+	if (!timespec64_valid(&duration) ||
+	    poll_select_set_timeout(end, duration.tv_sec, duration.tv_nsec))
+		return -EINVAL;
+	return 1;
+}
 
-		if (get_timespec64(&left, tsp))
-			return -EFAULT;
-		/* A cancellation before syscall entry bypasses the guest's
-		 * ordinary remaining-time update.
-		 */
-		if (ret == -EINTR && timespec64_equal(&left, &duration)) {
-			struct timespec64 now;
+static long native_wait_result(struct ukn_slot *slot, int nr, long ret,
+			       const struct timespec64 *end,
+			       bool *push_meta)
+{
+	if (ret == -ERESTARTSYS || ret == -ERESTARTNOINTR ||
+	    ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK)
+		ret = -EINTR;
+	if (end && nr != __NR_epoll_pwait2 && (ret >= 0 || ret == -EINTR)) {
+		struct timespec64 now, left;
 
-			ktime_get_ts64(&now);
-			left = timespec64_sub(duration, timespec64_sub(now, start));
-			if (left.tv_sec < 0)
-				left = (struct timespec64){};
-		}
+		ktime_get_ts64(&now);
+		left = timespec64_sub(*end, now);
+		if (left.tv_sec < 0)
+			left = (struct timespec64){};
 		slot->wait.sec = left.tv_sec;
 		slot->wait.nsec = left.tv_nsec;
 		*push_meta = true;
@@ -68,8 +56,9 @@ static long native_ppoll(struct native_task *n, const struct ukn_request *req,
 			 struct ukn_slot *slot, struct ukn_response *resp, bool *push_meta)
 {
 	struct pollfd *fds = (void *)slot->data;
-	struct pollfd __user *guest = n->buffer;
 	unsigned int count = READ_ONCE(slot->args[1]);
+	struct timespec64 end;
+	int timed;
 	u32 bytes;
 	long ret;
 
@@ -78,13 +67,13 @@ static long native_ppoll(struct native_task *n, const struct ukn_request *req,
 		return -EINVAL;
 	if (req->input_len != bytes)
 		return -EPROTO;
-	if (bytes && copy_to_user(guest, fds, bytes))
-		return -EFAULT;
-	ret = native_wait_run(n, slot, __NR_ppoll, (unsigned long)guest, count, 0, 0, push_meta);
+	timed = native_wait_deadline(slot, __NR_ppoll, &end);
+	if (timed < 0)
+		return timed;
+	ret = uk_native_poll(fds, count, timed ? &end : NULL);
+	ret = native_wait_result(slot, __NR_ppoll, ret, timed ? &end : NULL, push_meta);
 	if (ret < 0)
 		return ret;
-	if (bytes && copy_from_user(fds, guest, bytes))
-		return -EFAULT;
 	resp->len = bytes;
 	return ret;
 }
@@ -94,7 +83,9 @@ static long native_pselect(struct native_task *n, const struct ukn_request *req,
 {
 	int count = READ_ONCE(slot->args[0]);
 	unsigned long *sets = (void *)slot->data;
-	unsigned long ptrs[3] = {};
+	bool present[3];
+	struct timespec64 end;
+	int timed;
 	u32 bytes, total;
 	unsigned int words, i, k;
 	long ret;
@@ -106,9 +97,8 @@ static long native_pselect(struct native_task *n, const struct ukn_request *req,
 		return -EPROTO;
 	words = bytes / sizeof(unsigned long);
 	for (k = 0; k < 3; k++) {
-		if (READ_ONCE(slot->args[k + 1]))
-			ptrs[k] = (unsigned long)n->buffer + k * bytes;
-		else
+		present[k] = READ_ONCE(slot->args[k + 1]);
+		if (!present[k])
 			memset(sets + k * words, 0, bytes);
 		if (words)
 			sets[(k + 1) * words - 1] &= BITMAP_LAST_WORD_MASK(count);
@@ -128,17 +118,15 @@ static long native_pselect(struct native_task *n, const struct ukn_request *req,
 				return -EBADF;
 		}
 	}
-	if (total && copy_to_user(n->buffer, sets, total))
-		return -EFAULT;
-	ret = native_wait_run(n, slot, __NR_pselect6, count, ptrs[0], ptrs[1], ptrs[2], push_meta);
+	timed = native_wait_deadline(slot, __NR_pselect6, &end);
+	if (timed < 0)
+		return timed;
+	ret = uk_native_select(count, sets, present, timed ? &end : NULL);
+	ret = native_wait_result(slot, __NR_pselect6, ret, timed ? &end : NULL, push_meta);
 	if (ret < 0)
 		return ret;
-	if (ret > 0) {
-		if (total && copy_from_user(sets, n->buffer, total))
-			return -EFAULT;
-	} else if (total) {
+	if (!ret && total)
 		memset(sets, 0, total);
-	}
 	resp->len = total;
 	return ret;
 }
@@ -193,6 +181,8 @@ static long native_epoll_wait(struct native_task *n, struct ukn_slot *slot,
 	unsigned int epfd = READ_ONCE(slot->args[0]);
 	int raw_count = READ_ONCE(slot->args[2]);
 	u32 stride = NATIVE_APP_ARCH == UKN_X86_64 ? 12 : 16;
+	struct timespec64 end;
+	int timed;
 	u32 count;
 	long ret;
 
@@ -200,15 +190,17 @@ static long native_epoll_wait(struct native_task *n, struct ukn_slot *slot,
 	BUILD_BUG_ON(offsetof(struct epoll_event, data) != offsetof(struct ukn_epoll_event, data));
 	if (!ukn_epoll_bytes(raw_count, stride, &count, NULL))
 		return -EINVAL;
-	/* epoll_put_uevent leaves the arm64 alignment gap untouched. */
-	if (clear_user(n->buffer, count * sizeof(struct epoll_event)))
-		return -EFAULT;
-	ret = native_wait_run(n, slot, __NR_epoll_pwait2, epfd, (unsigned long)n->buffer,
-			      count, 0, push_meta);
+	memset(slot->data, 0, count * sizeof(struct epoll_event));
+	timed = native_wait_deadline(slot, __NR_epoll_pwait2, &end);
+	if (timed < 0)
+		return timed;
+	ret = uk_native_epoll_wait(epfd, (struct epoll_event *)slot->data, count,
+				   timed ? &end : NULL);
+	ret = native_wait_result(slot, __NR_epoll_pwait2, ret, timed ? &end : NULL, push_meta);
 	if (ret > 0) {
 		size_t bytes = ret * sizeof(struct epoll_event);
 
-		if (ret > count || copy_from_user(slot->data, n->buffer, bytes))
+		if (ret > count)
 			return -EFAULT;
 		resp->len = bytes;
 	}
@@ -250,6 +242,8 @@ static long native_wait_call(struct native_task *n, struct ukn_request *req,
 {
 	if (req->result < 0)
 		return req->result;
+	if (READ_ONCE(n->cancelled))
+		set_notify_signal(current);
 	switch (nr) {
 	case __NR_ppoll:
 		return native_ppoll(n, req, slot, resp, push_meta);

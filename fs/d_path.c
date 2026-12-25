@@ -3,6 +3,7 @@
 #include <linux/export.h>
 #include <linux/uaccess.h>
 #include <linux/fs_struct.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/prefetch.h>
@@ -413,6 +414,52 @@ static void __maybe_unused get_fs_root_and_pwd_rcu(struct fs_struct *fs, struct 
  *		return NULL;
  *	}
  */
+#ifdef CONFIG_KW_NATIVE
+long uk_native_getcwd(char *buf, unsigned long size)
+{
+	struct path pwd, root;
+	struct file *dir __free(fput) = NULL;
+	char *page;
+	long error;
+
+	page = __getname();
+	if (!page)
+		return -ENOMEM;
+	rcu_read_lock();
+	read_seqlock_excl(&current->fs->seq);
+	root = current->fs->root;
+	pwd = current->fs->pwd;
+	if (current->fs->kw_pwd)
+		dir = get_file(current->fs->kw_pwd);
+	read_sequnlock_excl(&current->fs->seq);
+	if (unlikely(d_unlinked(pwd.dentry))) {
+		rcu_read_unlock();
+		error = -ENOENT;
+	} else {
+		unsigned int len;
+		DECLARE_BUFFER(b, page, PATH_MAX);
+
+		prepend_char(&b, 0);
+		if (unlikely(prepend_path(&pwd, &root, &b) > 0))
+			prepend(&b, "(unreachable)", 13);
+		rcu_read_unlock();
+		len = PATH_MAX - b.len;
+		if (unlikely(len > PATH_MAX))
+			error = -ENAMETOOLONG;
+		else if (dir)
+			error = kwfile_getcwd_kernel(buf, size, dir, b.buf);
+		else if (unlikely(len > size))
+			error = -ERANGE;
+		else {
+			memcpy(buf, b.buf, len);
+			error = len;
+		}
+	}
+	__putname(page);
+	return error;
+}
+#endif
+
 SYSCALL_DEFINE2(getcwd, char __user *, buf, unsigned long, size)
 {
 	int error;

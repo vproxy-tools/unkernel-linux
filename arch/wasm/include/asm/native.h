@@ -5,6 +5,7 @@
 
 #include <linux/bug.h>
 #include <linux/pid_types.h>
+#include <linux/uio.h>
 #include <asm/page.h>
 
 #define WASM_IRQ_SOCK	15	/* Native host socket completions */
@@ -22,6 +23,8 @@ struct file *uk_native_epoll_file(int flags);
 struct file *uk_native_eventfd_file(unsigned int count, int flags);
 struct linux_binprm;
 struct open_how;
+struct iov_iter;
+struct pollfd;
 bool uk_native_proxy_enabled(void);
 bool uk_native_exec_blocked(const struct linux_binprm *bprm);
 int uk_native_exec(struct linux_binprm *bprm, u64 token);
@@ -32,6 +35,73 @@ int uk_native_reserve_fd(unsigned int fd, unsigned int flags);
 void uk_native_close_range(unsigned int first, unsigned int last, bool cloexec);
 int uk_native_openat(unsigned int fd, int dfd, const char *path,
 		     const struct open_how *args, bool strict);
+
+
+long uk_native_getdents64(unsigned int fd, void *dirent, size_t count);
+long uk_native_fault_getdents64(unsigned int fd, void *buffer, size_t count,
+				size_t available, u32 *copied);
+struct uk_native_user_io {
+	void *allocation;
+	struct iovec *vectors;
+	unsigned long *areas;
+	size_t *area_lens;
+	u32 segments;
+	struct iov_iter iter;
+};
+int uk_native_user_iter_init(struct uk_native_user_io *io, bool write,
+			     const void *buffer, size_t len, size_t available,
+			     const u32 *lengths, u32 segments);
+int uk_native_user_iter_copyout(struct uk_native_user_io *io, void *buffer,
+				size_t len);
+void uk_native_user_iter_exit(struct uk_native_user_io *io);
+ssize_t uk_native_fault_vfs_io(struct file *file, bool write, void *buffer,
+			       size_t len, size_t available, const u32 *lengths,
+			       u32 segments, loff_t *ppos, u32 flags, bool force);
+int uk_native_splice_prepare(struct file *in, struct file *out, bool off_in, bool off_out);
+ssize_t uk_native_sendfile(int out_fd, int in_fd, loff_t *ppos, size_t count);
+ssize_t uk_native_vfs_iter_read(struct file *file, struct iov_iter *iter,
+				loff_t *ppos, u32 flags, bool force);
+ssize_t uk_native_vfs_iter_write(struct file *file, struct iov_iter *iter,
+				 loff_t *ppos, u32 flags, bool force);
+ssize_t uk_native_legacy_io(struct file *file, bool write, void *buffer,
+			    size_t len, size_t available, const u32 *lengths,
+			    u32 segments, loff_t *ppos, int flags);
+int uk_native_execveat(int fd, const char *path, const char *const *argv,
+		       const char *const *envp, int flags);
+struct epoll_event;
+struct timespec64;
+int uk_native_poll(struct pollfd *fds, unsigned int count, struct timespec64 *end);
+int uk_native_select(int n, unsigned long *sets, const bool *present,
+		     struct timespec64 *end);
+int uk_native_epoll_wait(int fd, struct epoll_event *events, int count,
+			 struct timespec64 *end);
+struct filename;
+struct kstat;
+struct stat;
+struct statfs;
+struct statx;
+int cp_new_stat_kernel(const struct kstat *stat, struct stat *out);
+int uk_native_statat(int dfd, const char *path, int flags, struct kstat *stat);
+int uk_native_statx(int dfd, const char *path, int flags, u32 mask, struct statx *out);
+int uk_native_statfs(const char *path, struct statfs *out);
+int uk_native_fstatfs(int fd, struct statfs *out);
+long uk_native_getcwd(char *buf, unsigned long size);
+int uk_native_readlink(int dfd, const char *path, char *buf, int size);
+int uk_native_chdir(const char *path);
+int uk_native_truncate(const char *path, loff_t length);
+int uk_native_faccessat(int dfd, const char *path, int mode, int flags);
+int uk_native_fchmodat(int dfd, const char *path, umode_t mode, unsigned int flags);
+int uk_native_fchownat(int dfd, const char *path, uid_t user, gid_t group, int flags);
+int uk_native_utimensat(int dfd, const char *path, struct timespec64 *times, int flags);
+int filename_mkdirat(int dfd, struct filename *name, umode_t mode);
+int filename_mknodat(int dfd, struct filename *name, umode_t mode, unsigned int dev);
+int filename_rmdir(int dfd, struct filename *name);
+int filename_unlinkat(int dfd, struct filename *name);
+int filename_symlinkat(struct filename *from, int newdfd, struct filename *to);
+int filename_linkat(int olddfd, struct filename *from, int newdfd,
+		    struct filename *to, int flags);
+int filename_renameat2(int olddfd, struct filename *from, int newdfd,
+		       struct filename *to, unsigned int flags);
 
 struct task_struct;
 struct pid;

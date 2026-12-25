@@ -275,7 +275,11 @@ int inode_newsize_ok(const struct inode *inode, loff_t offset)
 
 	return 0;
 out_sig:
+#ifdef CONFIG_KW_NATIVE
+	uk_native_self_signal(SIGXFSZ);
+#else
 	send_sig(SIGXFSZ, current, 0);
+#endif
 out_big:
 	return -EFBIG;
 }

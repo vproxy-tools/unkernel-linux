@@ -1325,16 +1325,15 @@ DECLARE_RWSEM(uts_sem);
  * And we map 4.x and later versions to 2.6.60+x, so 4.0/5.0/6.0/... would be
  * 2.6.60.
  */
-static int override_release(char __user *release, size_t len)
+static size_t override_release_kernel(char *release, size_t len)
 {
-	int ret = 0;
+	size_t copy = 0;
 
 	if (current->personality & UNAME26) {
 		const char *rest = UTS_RELEASE;
 		char buf[65] = { 0 };
 		int ndots = 0;
 		unsigned v;
-		size_t copy;
 
 		while (*rest) {
 			if (*rest == '.' && ++ndots >= 3)
@@ -1345,11 +1344,34 @@ static int override_release(char __user *release, size_t len)
 		}
 		v = LINUX_VERSION_PATCHLEVEL + 60;
 		copy = clamp_t(size_t, len, 1, sizeof(buf));
-		copy = scnprintf(buf, copy, "2.6.%u%s", v, rest);
-		ret = copy_to_user(release, buf, copy + 1);
+		copy = scnprintf(buf, copy, "2.6.%u%s", v, rest) + 1;
+		memcpy(release, buf, copy);
 	}
-	return ret;
+	return copy;
 }
+
+static int override_release(char __user *release, size_t len)
+{
+	char buf[65];
+	size_t copy = override_release_kernel(buf, len);
+
+	return copy ? copy_to_user(release, buf, copy) : 0;
+}
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_uname(struct new_utsname *out)
+{
+	down_read(&uts_sem);
+	memcpy(out, utsname(), sizeof(*out));
+	up_read(&uts_sem);
+	override_release_kernel(out->release, sizeof(out->release));
+#ifdef COMPAT_UTS_MACHINE
+	if (personality(current->personality) == PER_LINUX32)
+		memcpy(out->machine, COMPAT_UTS_MACHINE, sizeof(COMPAT_UTS_MACHINE));
+#endif
+	return 0;
+}
+#endif
 
 SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 {
@@ -1562,6 +1584,21 @@ static int do_prlimit(struct task_struct *tsk, unsigned int resource,
 
 	return retval;
 }
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_prlimit(unsigned int resource, const struct rlimit *new_rlim,
+		      struct rlimit *old_rlim)
+{
+	struct rlimit copy;
+
+	if (new_rlim && resource != RLIMIT_NOFILE && resource != RLIMIT_NPROC &&
+	    resource != RLIMIT_FSIZE)
+		return -EOPNOTSUPP;
+	if (new_rlim)
+		copy = *new_rlim;
+	return do_prlimit(current, resource, new_rlim ? &copy : NULL, old_rlim);
+}
+#endif
 
 SYSCALL_DEFINE2(getrlimit, unsigned int, resource, struct rlimit __user *, rlim)
 {

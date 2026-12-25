@@ -4878,6 +4878,17 @@ int tcp_getsockopt(struct sock *sk, int level, int optname, char __user *optval,
 				 USER_SOCKPTR(optlen));
 }
 
+int tcp_getsockopt_sockptr(struct sock *sk, int level, int optname,
+			   sockptr_t optval, sockptr_t optlen)
+{
+	struct inet_connection_sock *icsk = inet_csk(sk);
+
+	if (level != SOL_TCP)
+		return READ_ONCE(icsk->icsk_af_ops)->getsockopt_sockptr(sk, level,
+							     optname, optval, optlen);
+	return do_tcp_getsockopt(sk, level, optname, optval, optlen);
+}
+
 #ifdef CONFIG_TCP_MD5SIG
 void tcp_md5_hash_skb_data(struct md5_ctx *ctx, const struct sk_buff *skb,
 			   unsigned int header_len)

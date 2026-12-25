@@ -1839,25 +1839,33 @@ static int udpv6_setsockopt(struct sock *sk, int level, int optname,
 	return ipv6_setsockopt(sk, level, optname, optval, optlen);
 }
 
-static int udpv6_getsockopt(struct sock *sk, int level, int optname,
-			    char __user *optval, int __user *optlen)
+static int udpv6_getsockopt_sockptr(struct sock *sk, int level, int optname,
+				    sockptr_t optval, sockptr_t optlen)
 {
+	struct kvec kvec;
 	sockopt_t opt;
 	int err;
 
 	if (level != SOL_UDP)
-		return ipv6_getsockopt(sk, level, optname, optval, optlen);
+		return ipv6_getsockopt_sockptr(sk, level, optname, optval, optlen);
 
-	err = sockopt_init_user(&opt, optval, optlen);
+	err = sockptr_to_sockopt(&opt, optval, optlen, &kvec);
 	if (err)
 		return err;
 
 	err = udp_lib_getsockopt(sk, level, optname, &opt);
 	if (err)
 		return err;
-	if (put_user(opt.optlen, optlen))
+	if (copy_to_sockptr(optlen, &opt.optlen, sizeof(opt.optlen)))
 		return -EFAULT;
 	return 0;
+}
+
+static int udpv6_getsockopt(struct sock *sk, int level, int optname,
+			    char __user *optval, int __user *optlen)
+{
+	return udpv6_getsockopt_sockptr(sk, level, optname, USER_SOCKPTR(optval),
+					USER_SOCKPTR(optlen));
 }
 
 
@@ -1917,6 +1925,7 @@ struct proto udpv6_prot = {
 	.destroy		= udpv6_destroy_sock,
 	.setsockopt		= udpv6_setsockopt,
 	.getsockopt		= udpv6_getsockopt,
+	.getsockopt_sockptr	= udpv6_getsockopt_sockptr,
 	.sendmsg		= udpv6_sendmsg,
 	.recvmsg		= udpv6_recvmsg,
 	.splice_eof		= udpv6_splice_eof,

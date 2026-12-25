@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <asm/native.h>
 #include <linux/file.h>
 #include <linux/mount.h>
 #include <linux/namei.h>
@@ -80,7 +81,7 @@ out:
 }
 EXPORT_SYMBOL_GPL(vfs_utimes);
 
-static int do_utimes_path(int dfd, const char __user *filename,
+static int do_utimes_path(int dfd, struct filename *name,
 		struct timespec64 *times, int flags)
 {
 	struct path path;
@@ -92,7 +93,6 @@ static int do_utimes_path(int dfd, const char __user *filename,
 	if (!(flags & AT_SYMLINK_NOFOLLOW))
 		lookup_flags |= LOOKUP_FOLLOW;
 
-	CLASS(filename_uflags, name)(filename, flags);
 	error = kwfile_reject(dfd, name);
 	if (error)
 		return error;
@@ -143,8 +143,30 @@ long do_utimes(int dfd, const char __user *filename, struct timespec64 *times,
 {
 	if (filename == NULL && dfd != AT_FDCWD)
 		return do_utimes_fd(dfd, times, flags);
-	return do_utimes_path(dfd, filename, times, flags);
+	{
+		CLASS(filename_uflags, name)(filename, flags);
+
+		return do_utimes_path(dfd, name, times, flags);
+	}
 }
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_utimensat(int dfd, const char *path, struct timespec64 *times, int flags)
+{
+	if (times && times[0].tv_nsec == UTIME_OMIT && times[1].tv_nsec == UTIME_OMIT)
+		return 0;
+	if (!path && dfd != AT_FDCWD)
+		return do_utimes_fd(dfd, times, flags);
+	{
+		CLASS(filename_kernel_maybe_null, name)(path, flags);
+		if (IS_ERR(name))
+			return PTR_ERR(name);
+		if (!name)
+			name = getname_kernel("");
+		return do_utimes_path(dfd, name, times, flags);
+	}
+}
+#endif
 
 SYSCALL_DEFINE4(utimensat, int, dfd, const char __user *, filename,
 		struct __kernel_timespec __user *, utimes, int, flags)

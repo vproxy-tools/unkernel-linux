@@ -49,6 +49,8 @@ struct inet_connection_sock_af_ops {
 				  sockptr_t optval, unsigned int optlen);
 	int	    (*getsockopt)(struct sock *sk, int level, int optname,
 				  char __user *optval, int __user *optlen);
+	int	    (*getsockopt_sockptr)(struct sock *sk, int level, int optname,
+				  sockptr_t optval, sockptr_t optlen);
 	void	    (*mtu_reduced)(struct sock *sk);
 };
 

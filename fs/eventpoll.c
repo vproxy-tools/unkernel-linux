@@ -9,6 +9,7 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/sched/signal.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/signal.h>
@@ -2068,7 +2069,7 @@ static int ep_modify(struct eventpoll *ep, struct epitem *epi,
 static int ep_deliver_event(struct eventpoll *ep, struct epitem *epi,
 			    poll_table *pt,
 			    struct epoll_event __user **uevents,
-			    struct list_head *scan_batch)
+			    struct list_head *scan_batch, bool kernel_events)
 {
 	struct epoll_event __user *next;
 	struct wakeup_source *ws;
@@ -2099,7 +2100,12 @@ static int ep_deliver_event(struct eventpoll *ep, struct epitem *epi,
 	if (!revents)
 		return 0;
 
-	next = epoll_put_uevent(revents, epi->event.data, *uevents);
+	if (kernel_events) {
+		**uevents = (struct epoll_event){ .events = revents, .data = epi->event.data };
+		next = *uevents + 1;
+	} else {
+		next = epoll_put_uevent(revents, epi->event.data, *uevents);
+	}
 	if (!next) {
 		/*
 		 * copy_to_user() faulted: put the item back so
@@ -2129,7 +2135,7 @@ static int ep_deliver_event(struct eventpoll *ep, struct epitem *epi,
 }
 
 static int ep_send_events(struct eventpoll *ep,
-			  struct epoll_event __user *events, int maxevents)
+			  struct epoll_event __user *events, int maxevents, bool kernel_events)
 {
 	struct epitem *epi, *tmp;
 	LIST_HEAD(scan_batch);
@@ -2159,7 +2165,7 @@ static int ep_send_events(struct eventpoll *ep,
 		if (res >= maxevents)
 			break;
 
-		delivered = ep_deliver_event(ep, epi, &pt, &events, &scan_batch);
+		delivered = ep_deliver_event(ep, epi, &pt, &events, &scan_batch, kernel_events);
 		if (delivered < 0) {
 			if (!res)
 				res = delivered;
@@ -2215,7 +2221,7 @@ static int ep_autoremove_wake_function(struct wait_queue_entry *wq_entry,
 }
 
 static int ep_try_send_events(struct eventpoll *ep,
-			      struct epoll_event __user *events, int maxevents)
+			      struct epoll_event __user *events, int maxevents, bool kernel_events)
 {
 	int res;
 
@@ -2224,7 +2230,7 @@ static int ep_try_send_events(struct eventpoll *ep,
 	 * there's still timeout left over, we go trying again in search of
 	 * more luck.
 	 */
-	res = ep_send_events(ep, events, maxevents);
+	res = ep_send_events(ep, events, maxevents, kernel_events);
 	if (res > 0)
 		ep_suspend_napi_irqs(ep);
 	return res;
@@ -2256,7 +2262,7 @@ static int ep_schedule_timeout(ktime_t *to)
  *          error code, in case of error.
  */
 static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
-		   int maxevents, struct timespec64 *timeout)
+		   int maxevents, struct timespec64 *timeout, bool kernel_events)
 {
 	int res, timed_out = 0;
 	bool eavail;
@@ -2289,7 +2295,7 @@ static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
 
 	while (1) {
 		if (eavail) {
-			res = ep_try_send_events(ep, events, maxevents);
+			res = ep_try_send_events(ep, events, maxevents, kernel_events);
 			if (res)
 				return res;
 		}
@@ -2787,14 +2793,14 @@ SYSCALL_DEFINE4(epoll_ctl, int, epfd, int, op, int, fd,
 }
 
 static int ep_check_params(struct file *file, struct epoll_event __user *evs,
-			   int maxevents)
+			   int maxevents, bool kernel_events)
 {
 	/* The maximum number of event must be greater than zero */
 	if (maxevents <= 0 || maxevents > EP_MAX_EVENTS)
 		return -EINVAL;
 
 	/* Verify that the area passed by the user is writeable */
-	if (!access_ok(evs, maxevents * sizeof(struct epoll_event)))
+	if (!kernel_events && !access_ok(evs, maxevents * sizeof(struct epoll_event)))
 		return -EFAULT;
 
 	/*
@@ -2813,7 +2819,7 @@ int epoll_sendevents(struct file *file, struct epoll_event __user *events,
 	struct eventpoll *ep;
 	int ret;
 
-	ret = ep_check_params(file, events, maxevents);
+	ret = ep_check_params(file, events, maxevents, false);
 	if (unlikely(ret))
 		return ret;
 
@@ -2823,7 +2829,7 @@ int epoll_sendevents(struct file *file, struct epoll_event __user *events,
 	 * poll readiness anyway.
 	 */
 	if (ep_events_available(ep))
-		return ep_try_send_events(ep, events, maxevents);
+		return ep_try_send_events(ep, events, maxevents, false);
 	return 0;
 }
 
@@ -2832,7 +2838,7 @@ int epoll_sendevents(struct file *file, struct epoll_event __user *events,
  * part of the user space epoll_wait(2).
  */
 static int do_epoll_wait(int epfd, struct epoll_event __user *events,
-			 int maxevents, struct timespec64 *to)
+			 int maxevents, struct timespec64 *to, bool kernel_events)
 {
 	struct eventpoll *ep;
 	int ret;
@@ -2842,7 +2848,7 @@ static int do_epoll_wait(int epfd, struct epoll_event __user *events,
 	if (fd_empty(f))
 		return -EBADF;
 
-	ret = ep_check_params(fd_file(f), events, maxevents);
+	ret = ep_check_params(fd_file(f), events, maxevents, kernel_events);
 	if (unlikely(ret))
 		return ret;
 
@@ -2853,8 +2859,16 @@ static int do_epoll_wait(int epfd, struct epoll_event __user *events,
 	ep = fd_file(f)->private_data;
 
 	/* Time to fish for events ... */
-	return ep_poll(ep, events, maxevents, to);
+	return ep_poll(ep, events, maxevents, to, kernel_events);
 }
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
+			 struct timespec64 *to)
+{
+	return do_epoll_wait(epfd, (struct epoll_event __user *)events, maxevents, to, true);
+}
+#endif
 
 SYSCALL_DEFINE4(epoll_wait, int, epfd, struct epoll_event __user *, events,
 		int, maxevents, int, timeout)
@@ -2862,7 +2876,7 @@ SYSCALL_DEFINE4(epoll_wait, int, epfd, struct epoll_event __user *, events,
 	struct timespec64 to;
 
 	return do_epoll_wait(epfd, events, maxevents,
-			     ep_timeout_to_timespec(&to, timeout));
+			     ep_timeout_to_timespec(&to, timeout), false);
 }
 
 /*
@@ -2883,7 +2897,7 @@ static int do_epoll_pwait(int epfd, struct epoll_event __user *events,
 	if (error)
 		return error;
 
-	error = do_epoll_wait(epfd, events, maxevents, to);
+	error = do_epoll_wait(epfd, events, maxevents, to, false);
 
 	restore_saved_sigmask_unless(error == -EINTR);
 
@@ -2979,7 +2993,7 @@ static int do_compat_epoll_pwait(int epfd, struct epoll_event __user *events,
 	if (err)
 		return err;
 
-	err = do_epoll_wait(epfd, events, maxevents, timeout);
+	err = do_epoll_wait(epfd, events, maxevents, timeout, false);
 
 	restore_saved_sigmask_unless(err == -EINTR);
 

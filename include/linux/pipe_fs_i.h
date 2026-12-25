@@ -352,6 +352,7 @@ long pipe_fcntl(struct file *, unsigned int, unsigned int arg);
 struct pipe_inode_info *get_pipe_info(struct file *file, bool for_splice);
 
 int create_pipe_files(struct file **, int);
+int pipe_fionread(struct file *file);
 unsigned int round_pipe_size(unsigned int size);
 
 #endif

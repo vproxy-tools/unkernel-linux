@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/syscalls.h>
 #include <linux/export.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/mount.h>
@@ -128,6 +129,44 @@ int fd_statfs(int fd, struct kstatfs *st)
 		return -EOPNOTSUPP;
 	return vfs_statfs(&fd_file(f)->f_path, st);
 }
+
+#ifdef CONFIG_KW_NATIVE
+static int native_statfs_copy(struct kstatfs *st, struct statfs *out)
+{
+	if (sizeof(*out) != sizeof(*st))
+		return -EOPNOTSUPP;
+	memcpy(out, st, sizeof(*out));
+	return 0;
+}
+
+int uk_native_statfs(const char *path, struct statfs *out)
+{
+	struct kstatfs st;
+	struct path p;
+	CLASS(filename_kernel_maybe_null, name)(path, 0);
+	int error;
+
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	error = kwfile_reject(AT_FDCWD, name);
+	if (error)
+		return error;
+	error = filename_lookup(AT_FDCWD, name, LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT, &p, NULL);
+	if (error)
+		return error;
+	error = vfs_statfs(&p, &st);
+	path_put(&p);
+	return error ?: native_statfs_copy(&st, out);
+}
+
+int uk_native_fstatfs(int fd, struct statfs *out)
+{
+	struct kstatfs st;
+	int error = fd_statfs(fd, &st);
+
+	return error ?: native_statfs_copy(&st, out);
+}
+#endif
 
 static int do_statfs_native(struct kstatfs *st, struct statfs __user *p)
 {

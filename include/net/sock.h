@@ -1313,6 +1313,9 @@ struct proto {
 	int			(*getsockopt)(struct sock *sk, int level,
 					int optname, char __user *optval,
 					int __user *option);
+	int			(*getsockopt_sockptr)(struct sock *sk, int level,
+					int optname, sockptr_t optval,
+					sockptr_t optlen);
 	void			(*keepalive)(struct sock *sk, int valbool);
 #ifdef CONFIG_COMPAT
 	int			(*compat_ioctl)(struct sock *sk,
@@ -1969,6 +1972,10 @@ int sock_no_mmap(struct file *file, struct socket *sock,
  */
 int sock_common_getsockopt(struct socket *sock, int level, int optname,
 				  char __user *optval, int __user *optlen);
+int sock_common_getsockopt_sockptr(struct socket *sock, int level, int optname,
+				   sockptr_t optval, sockptr_t optlen);
+int sockptr_to_sockopt(sockopt_t *opt, sockptr_t optval, sockptr_t optlen,
+		       struct kvec *kvec);
 int sock_common_recvmsg(struct socket *sock, struct msghdr *msg, size_t size,
 			int flags);
 int sock_common_setsockopt(struct socket *sock, int level, int optname,

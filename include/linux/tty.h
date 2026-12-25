@@ -454,6 +454,10 @@ int tty_set_termios(struct tty_struct *tty, struct ktermios *kt);
 void tty_wakeup(struct tty_struct *tty);
 
 int tty_mode_ioctl(struct tty_struct *tty, unsigned int cmd, unsigned long arg);
+int n_tty_input_available(struct tty_struct *tty);
+int uk_native_pty_ioctl(struct tty_struct *tty, unsigned int cmd, void *arg);
+int uk_native_tty_ioctl(struct tty_struct *tty, unsigned int cmd, void *arg);
+int uk_native_tty_file_ioctl(struct file *file, unsigned int cmd, void *arg);
 int tty_perform_flush(struct tty_struct *tty, unsigned long arg);
 struct tty_struct *tty_init_dev(struct tty_driver *driver, int idx);
 void tty_release_struct(struct tty_struct *tty, int idx);

@@ -454,6 +454,10 @@ extern int __sys_sendto(int fd, void __user *buff, size_t len,
 extern struct file *do_accept(struct file *file, struct proto_accept_arg *arg,
 			      struct sockaddr __user *upeer_sockaddr,
 			      int __user *upeer_addrlen, int flags);
+extern struct file *do_accept_kernel(struct file *file,
+				     struct proto_accept_arg *arg,
+				     struct sockaddr_storage *address,
+				     int *addrlen, int flags);
 extern int __sys_accept4(int fd, struct sockaddr __user *upeer_sockaddr,
 			 int __user *upeer_addrlen, int flags);
 extern int __sys_socket(int family, int type, int protocol);
@@ -477,4 +481,7 @@ extern int __sys_socketpair(int family, int type, int protocol,
 			    int __user *usockvec);
 extern int __sys_shutdown_sock(struct socket *sock, int how);
 extern int __sys_shutdown(int fd, int how);
+#ifdef CONFIG_KW_NATIVE
+int uk_native_sock_ioctl(struct socket *sock, unsigned int cmd, int *value);
+#endif
 #endif /* _LINUX_SOCKET_H */

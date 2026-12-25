@@ -14,6 +14,9 @@
 
 #if IS_ENABLED(CONFIG_UNIX)
 struct unix_sock *unix_get_socket(struct file *filp);
+#ifdef CONFIG_KW_NATIVE
+int uk_native_unix_ioctl(struct socket *sock, unsigned int cmd, int *value);
+#endif
 #else
 static inline struct unix_sock *unix_get_socket(struct file *filp)
 {

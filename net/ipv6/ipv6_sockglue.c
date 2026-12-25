@@ -1440,32 +1440,40 @@ int do_ipv6_getsockopt(struct sock *sk, int level, int optname,
 	return 0;
 }
 
-int ipv6_getsockopt(struct sock *sk, int level, int optname,
-		    char __user *optval, int __user *optlen)
+int ipv6_getsockopt_sockptr(struct sock *sk, int level, int optname,
+			    sockptr_t optval, sockptr_t optlen)
 {
 	int err;
 
 	if (level == SOL_IP && sk->sk_type != SOCK_RAW)
-		return ip_getsockopt(sk, level, optname, optval, optlen);
+		return ip_getsockopt_sockptr(sk, level, optname, optval, optlen);
 
 	if (level != SOL_IPV6)
 		return -ENOPROTOOPT;
 
-	err = do_ipv6_getsockopt(sk, level, optname,
-				 USER_SOCKPTR(optval), USER_SOCKPTR(optlen));
+	err = do_ipv6_getsockopt(sk, level, optname, optval, optlen);
 #ifdef CONFIG_NETFILTER
-	/* we need to exclude all possible ENOPROTOOPTs except default case */
-	if (err == -ENOPROTOOPT && optname != IPV6_2292PKTOPTIONS) {
+	/* Netfilter's legacy callback still accepts user pointers only. */
+	if (err == -ENOPROTOOPT && optname != IPV6_2292PKTOPTIONS &&
+	    !optval.is_kernel && !optlen.is_kernel) {
 		int len;
 
-		if (get_user(len, optlen))
+		if (copy_from_sockptr(&len, optlen, sizeof(len)))
 			return -EFAULT;
 
-		err = nf_getsockopt(sk, PF_INET6, optname, optval, &len);
+		err = nf_getsockopt(sk, PF_INET6, optname, optval.user, &len);
 		if (err >= 0)
-			err = put_user(len, optlen);
+			err = copy_to_sockptr(optlen, &len, sizeof(len));
 	}
 #endif
 	return err;
+}
+EXPORT_SYMBOL(ipv6_getsockopt_sockptr);
+
+int ipv6_getsockopt(struct sock *sk, int level, int optname,
+		    char __user *optval, int __user *optlen)
+{
+	return ipv6_getsockopt_sockptr(sk, level, optname, USER_SOCKPTR(optval),
+				       USER_SOCKPTR(optlen));
 }
 EXPORT_SYMBOL(ipv6_getsockopt);

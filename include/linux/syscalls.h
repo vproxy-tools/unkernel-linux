@@ -1273,20 +1273,21 @@ int compat_ksys_ipc(u32 call, int first, int second,
  * The following kernel syscall equivalents are just wrappers to fs-internal
  * functions. Therefore, provide stubs to be inlined at the callsites.
  */
-extern int do_fchownat(int dfd, const char __user *filename, uid_t user,
+extern int do_fchownat(int dfd, struct filename *name, uid_t user,
 		       gid_t group, int flag);
 
 static inline long ksys_chown(const char __user *filename, uid_t user,
 			      gid_t group)
 {
-	return do_fchownat(AT_FDCWD, filename, user, group, 0);
+	CLASS(filename, name)(filename);
+	return do_fchownat(AT_FDCWD, name, user, group, 0);
 }
 
 static inline long ksys_lchown(const char __user *filename, uid_t user,
 			       gid_t group)
 {
-	return do_fchownat(AT_FDCWD, filename, user, group,
-			     AT_SYMLINK_NOFOLLOW);
+	CLASS(filename, name)(filename);
+	return do_fchownat(AT_FDCWD, name, user, group, AT_SYMLINK_NOFOLLOW);
 }
 
 #define FTRUNCATE_LFS	(1u << 0)	/* allow truncating > 32-bit */

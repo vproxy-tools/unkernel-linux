@@ -2014,6 +2014,7 @@ const struct inet_connection_sock_af_ops ipv6_specific = {
 	.net_header_len	   = sizeof(struct ipv6hdr),
 	.setsockopt	   = ipv6_setsockopt,
 	.getsockopt	   = ipv6_getsockopt,
+	.getsockopt_sockptr = ipv6_getsockopt_sockptr,
 	.mtu_reduced	   = tcp_v6_mtu_reduced,
 };
 
@@ -2045,6 +2046,7 @@ static const struct inet_connection_sock_af_ops ipv6_mapped = {
 	.net_header_len	   = sizeof(struct iphdr),
 	.setsockopt	   = ipv6_setsockopt,
 	.getsockopt	   = ipv6_getsockopt,
+	.getsockopt_sockptr = ipv6_getsockopt_sockptr,
 	.mtu_reduced	   = tcp_v4_mtu_reduced,
 };
 
@@ -2288,6 +2290,7 @@ struct proto tcpv6_prot = {
 	.shutdown		= tcp_shutdown,
 	.setsockopt		= tcp_setsockopt,
 	.getsockopt		= tcp_getsockopt,
+	.getsockopt_sockptr	= tcp_getsockopt_sockptr,
 	.bpf_bypass_getsockopt	= tcp_bpf_bypass_getsockopt,
 	.keepalive		= tcp_set_keepalive,
 	.recvmsg		= tcp_recvmsg,

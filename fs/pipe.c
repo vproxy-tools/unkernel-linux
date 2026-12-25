@@ -691,25 +691,27 @@ fifo_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	return ret;
 }
 
-static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+int pipe_fionread(struct file *filp)
 {
 	struct pipe_inode_info *pipe = filp->private_data;
-	unsigned int count, head, tail;
+	unsigned int count = 0, head, tail;
 
+	mutex_lock(&pipe->mutex);
+	head = pipe->head;
+	tail = pipe->tail;
+	while (!pipe_empty(head, tail)) {
+		count += pipe_buf(pipe, tail)->len;
+		tail++;
+	}
+	mutex_unlock(&pipe->mutex);
+	return count;
+}
+
+static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
 	switch (cmd) {
 	case FIONREAD:
-		mutex_lock(&pipe->mutex);
-		count = 0;
-		head = pipe->head;
-		tail = pipe->tail;
-
-		while (!pipe_empty(head, tail)) {
-			count += pipe_buf(pipe, tail)->len;
-			tail++;
-		}
-		mutex_unlock(&pipe->mutex);
-
-		return put_user(count, (int __user *)arg);
+		return put_user(pipe_fionread(filp), (int __user *)arg);
 
 #ifdef CONFIG_WATCH_QUEUE
 	case IOC_WATCH_QUEUE_SET_SIZE: {
@@ -724,9 +726,8 @@ static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return watch_queue_set_filter(
 			pipe, (struct watch_notification_filter __user *)arg);
 #endif
-
 	default:
-		return -ENOIOCTLCMD;
+		return -ENOTTY;
 	}
 }
 

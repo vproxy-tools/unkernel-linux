@@ -2569,6 +2569,8 @@ static inline struct filename *getname(const char __user *name)
 	return getname_flags(name, 0);
 }
 extern struct filename *getname_kernel(const char *);
+extern struct filename *getname_kernel_uflags(const char *, int);
+extern struct filename *getname_kernel_maybe_null(const char *, int);
 extern struct filename *__getname_maybe_null(const char __user *);
 static inline struct filename *getname_maybe_null(const char __user *name, int flags)
 {
@@ -2595,6 +2597,8 @@ struct filename *complete_getname(struct delayed_filename *);
 
 DEFINE_CLASS(filename, struct filename *, putname(_T), getname(p), const char __user *p)
 EXTEND_CLASS(filename, _kernel, getname_kernel(p), const char *p)
+EXTEND_CLASS(filename, _kernel_uflags, getname_kernel_uflags(p, f), const char *p, unsigned int f)
+EXTEND_CLASS(filename, _kernel_maybe_null, getname_kernel_maybe_null(p, f), const char *p, unsigned int f)
 EXTEND_CLASS(filename, _flags, getname_flags(p, f), const char __user *p, unsigned int f)
 EXTEND_CLASS(filename, _uflags, getname_uflags(p, f), const char __user *p, unsigned int f)
 EXTEND_CLASS(filename, _maybe_null, getname_maybe_null(p, f), const char __user *p, unsigned int f)
@@ -3255,6 +3259,7 @@ static inline int vfs_lstat(const char __user *name, struct kstat *stat)
 
 extern const char *vfs_get_link(struct dentry *, struct delayed_call *);
 extern int vfs_readlink(struct dentry *, char __user *, int);
+extern int vfs_readlink_kernel(struct dentry *, char *, int);
 
 extern struct file_system_type *get_filesystem(struct file_system_type *fs);
 extern void put_filesystem(struct file_system_type *fs);

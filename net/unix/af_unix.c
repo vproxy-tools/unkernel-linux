@@ -3296,6 +3296,21 @@ static int unix_open_file(struct sock *sk)
 	return FD_ADD(O_CLOEXEC, dentry_open(&unix_sk(sk)->path, O_PATH, current_cred()));
 }
 
+#ifdef CONFIG_KW_NATIVE
+int uk_native_unix_ioctl(struct socket *sock, unsigned int cmd, int *value)
+{
+	long amount;
+
+	if (cmd != FIONREAD)
+		return -ENOIOCTLCMD;
+	amount = unix_inq_len(sock->sk);
+	if (amount < 0)
+		return amount;
+	*value = amount;
+	return 0;
+}
+#endif
+
 static int unix_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 {
 	struct sock *sk = sock->sk;

@@ -17,8 +17,11 @@
 
 #include <linux/init.h>
 #include <linux/export.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/slab.h>
 #include <linux/wordpart.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/filelock.h>
 #include <linux/namei.h>
@@ -297,6 +300,28 @@ struct filename *getname_kernel(const char *filename)
 	return do_getname_kernel(filename, false);
 }
 EXPORT_SYMBOL(getname_kernel);
+
+#ifdef CONFIG_KW_NATIVE
+struct filename *getname_kernel_uflags(const char *path, int flags)
+{
+	if (!path)
+		return ERR_PTR(-EFAULT);
+	if (!path[0] && !(flags & AT_EMPTY_PATH))
+		return ERR_PTR(-ENOENT);
+	return getname_kernel(path);
+}
+
+struct filename *getname_kernel_maybe_null(const char *path, int flags)
+{
+	if (flags & AT_EMPTY_PATH && (!path || !path[0]))
+		return NULL;
+	if (!path)
+		return ERR_PTR(-EFAULT);
+	if (!path[0])
+		return ERR_PTR(-ENOENT);
+	return getname_kernel(path);
+}
+#endif
 
 void putname(struct filename *name)
 {
@@ -6696,6 +6721,55 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
 	return res;
 }
 EXPORT_SYMBOL(vfs_readlink);
+
+#ifdef CONFIG_KW_NATIVE
+int vfs_readlink_kernel(struct dentry *dentry, char *buffer, int buflen)
+{
+	struct inode *inode = d_inode(dentry);
+	DEFINE_DELAYED_CALL(done);
+	const char *link;
+	int len;
+
+	if (inode->i_opflags & IOP_CACHED_LINK)
+		link = inode->i_link;
+	else {
+		if (!(inode->i_opflags & IOP_DEFAULT_READLINK)) {
+			if (inode->i_op->readlink) {
+				unsigned long user;
+				int ret;
+
+				user = vm_mmap(NULL, 0, buflen, PROT_READ | PROT_WRITE,
+					       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+				if (IS_ERR_VALUE(user))
+					return user;
+				ret = inode->i_op->readlink(dentry, (void __user *)user,
+							    buflen);
+				if (ret > 0 && copy_from_user(buffer, (void __user *)user, ret))
+					ret = -EFAULT;
+				vm_munmap(user, buflen);
+				return ret;
+			}
+			if (!d_is_symlink(dentry))
+				return -EINVAL;
+			spin_lock(&inode->i_lock);
+			inode->i_opflags |= IOP_DEFAULT_READLINK;
+			spin_unlock(&inode->i_lock);
+		}
+		link = READ_ONCE(inode->i_link);
+		if (!link) {
+			link = inode->i_op->get_link(dentry, inode, &done);
+			if (IS_ERR(link))
+				return PTR_ERR(link);
+		}
+	}
+	len = strlen(link);
+	if (len > buflen)
+		len = buflen;
+	memcpy(buffer, link, len);
+	do_delayed_call(&done);
+	return len;
+}
+#endif
 
 /**
  * vfs_get_link - get symlink body

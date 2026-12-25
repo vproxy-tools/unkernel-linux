@@ -2655,6 +2655,20 @@ static struct tty_struct *tty_pair_get_tty(struct tty_struct *tty)
 /*
  * Split this up, as gcc can choke on it otherwise..
  */
+#ifdef CONFIG_KW_NATIVE
+int uk_native_tty_file_ioctl(struct file *file, unsigned int cmd, void *arg)
+{
+	struct tty_struct *tty;
+
+	if (file->f_op->unlocked_ioctl != tty_ioctl)
+		return -ENOTTY;
+	tty = file_tty(file);
+	if (!tty)
+		return -ENOTTY;
+	return uk_native_tty_ioctl(tty, cmd, arg);
+}
+#endif
+
 long tty_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct tty_struct *tty = file_tty(file);

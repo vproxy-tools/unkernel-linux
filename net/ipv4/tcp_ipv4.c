@@ -2364,6 +2364,7 @@ const struct inet_connection_sock_af_ops ipv4_specific = {
 	.net_header_len	   = sizeof(struct iphdr),
 	.setsockopt	   = ip_setsockopt,
 	.getsockopt	   = ip_getsockopt,
+	.getsockopt_sockptr = ip_getsockopt_sockptr,
 	.mtu_reduced	   = tcp_v4_mtu_reduced,
 };
 
@@ -3359,6 +3360,7 @@ struct proto tcp_prot = {
 	.shutdown		= tcp_shutdown,
 	.setsockopt		= tcp_setsockopt,
 	.getsockopt		= tcp_getsockopt,
+	.getsockopt_sockptr	= tcp_getsockopt_sockptr,
 	.bpf_bypass_getsockopt	= tcp_bpf_bypass_getsockopt,
 	.keepalive		= tcp_set_keepalive,
 	.recvmsg		= tcp_recvmsg,

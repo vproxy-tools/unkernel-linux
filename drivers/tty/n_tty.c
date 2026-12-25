@@ -2476,21 +2476,27 @@ static unsigned long inq_canon(struct n_tty_data *ldata)
 	return nr;
 }
 
+int n_tty_input_available(struct tty_struct *tty)
+{
+	struct n_tty_data *ldata = tty->disc_data;
+
+	scoped_guard(rwsem_write, &tty->termios_rwsem) {
+		if (L_ICANON(tty) && !L_EXTPROC(tty))
+			return inq_canon(ldata);
+		return read_cnt(ldata);
+	}
+}
+
 static int n_tty_ioctl(struct tty_struct *tty, unsigned int cmd,
 		       unsigned long arg)
 {
-	struct n_tty_data *ldata = tty->disc_data;
 	unsigned int num;
 
 	switch (cmd) {
 	case TIOCOUTQ:
 		return put_user(tty_chars_in_buffer(tty), (int __user *) arg);
 	case TIOCINQ:
-		scoped_guard(rwsem_write, &tty->termios_rwsem)
-			if (L_ICANON(tty) && !L_EXTPROC(tty))
-				num = inq_canon(ldata);
-			else
-				num = read_cnt(ldata);
+		num = n_tty_input_available(tty);
 		return put_user(num, (unsigned int __user *) arg);
 	default:
 		return n_tty_ioctl_helper(tty, cmd, arg);

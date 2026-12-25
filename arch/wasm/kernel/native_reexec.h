@@ -4,6 +4,7 @@
 #define WASM_NATIVE_REEXEC_H
 
 #include <linux/delay.h>
+#include <linux/seccomp.h>
 
 /* Pair with Host wait_exiting_siblings(): after pthread_join() returns on the
  * Host, the exiting sibling's Guest task may still be finishing do_exit() and
@@ -124,17 +125,16 @@ static int native_exec_read(struct native_task *n, struct ukn_request *req,
 	return 0;
 }
 
-/* Build an ordinary LP64 argument block in this guest's old mm. Linux
+/* Build an ordinary LP64 argument block in task-private kernel memory. Linux
  * performs the actual exec limits, permission and interpreter checks.
  */
 static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *input,
 			      size_t size, int nr)
 {
 	const char *path = (const char *)(input + 1);
-	unsigned long __user *vector;
+	unsigned long *vector;
 	size_t bytes, off, strings, i;
-	unsigned long base;
-	int err;
+	void *base;
 
 	if (!input->path_bytes || input->path_bytes > PATH_MAX ||
 	    input->bytes > UKN_ARG_MAX || input->argc > input->bytes ||
@@ -150,14 +150,13 @@ static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *
 		return -EINVAL;
 
 	strings = input->argc + input->envc;
-	ctx->length = ALIGN(bytes, sizeof(*vector)) + (strings + 2) * sizeof(*vector);
-	base = native_buffer_map(ctx->length, PROT_READ | PROT_WRITE);
-	if (IS_ERR_VALUE(base))
-		return base;
+	base = kvzalloc(ALIGN(bytes, sizeof(*vector)) +
+			(strings + 2) * sizeof(*vector), GFP_KERNEL);
+	if (!base)
+		return -ENOMEM;
 	ctx->map = base;
-	if (copy_to_user((void __user *)base, path, bytes))
-		return -EFAULT;
-	vector = (unsigned long __user *)(base + ALIGN(bytes, sizeof(*vector)));
+	memcpy((void *)base, path, bytes);
+	vector = (unsigned long *)(base + ALIGN(bytes, sizeof(*vector)));
 	off = input->path_bytes;
 	/* Anonymous zeroed memory provides both terminating NULL entries. */
 	for (i = 0; i < strings; i++) {
@@ -166,9 +165,7 @@ static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *
 
 		if (!end)
 			return -EINVAL;
-		err = put_user(base + off, vector + index);
-		if (err)
-			return err;
+		vector[index] = (unsigned long)(base + off);
 		off = end - path + 1;
 		cond_resched();
 	}
@@ -183,6 +180,9 @@ static int native_check_cross_state(struct files_struct *files, u32 *streams_out
 
 	if (!thread_group_leader(current) || !thread_group_empty(current) ||
 	    atomic_read(&files->count) != 1)
+		return -EOPNOTSUPP;
+	if (seccomp_mode(&current->seccomp) != SECCOMP_MODE_DISABLED ||
+	    READ_ONCE(current->ptrace) || READ_ONCE(current_thread_info()->syscall_work))
 		return -EOPNOTSUPP;
 	scoped_guard(read_lock, &tasklist_lock) {
 		if (!list_empty(&current->children))
@@ -392,7 +392,7 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
 {
 	struct native_reexec ctx = { .request = req, .old_mm = current->mm };
 	struct ukn_exec_input *input __free(kvfree) = NULL;
-	unsigned long argv, envp;
+	unsigned long *argv, *envp;
 	int dirfd, flags;
 	size_t size = req->result;
 	long ret;
@@ -411,7 +411,7 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
 	if (ret)
 		goto out;
 	argv = ctx.map + ALIGN(size - sizeof(*input), sizeof(unsigned long));
-	envp = argv + (input->argc + 1) * sizeof(unsigned long);
+	envp = argv + input->argc + 1;
 	dirfd = input->dirfd;
 	flags = input->flags;
 	ctx.blocked = input->blocked;
@@ -419,15 +419,16 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
 	kvfree(no_free_ptr(input));
 	native_wait_exiting_siblings(n);
 	n->exec = &ctx;
-	ret = native_syscall6(n, __NR_execveat, dirfd, ctx.map, argv, envp, flags, 0);
+	ret = uk_native_execveat(dirfd, (const char *)ctx.map,
+				 (const char *const *)argv,
+				 (const char *const *)envp, flags);
 	if (current->mm != ctx.old_mm) {
-		/* exec_mmap replaced the address space. Old mappings are gone;
-		 * never munmap their addresses in the new mm.
-		 */
-		ctx.map = 0;
+		/* The kernel argument block is independent of the exec mm. */
 		if (!ctx.committed) {
-			n->buffer = NULL;
-			n->guard = NULL;
+			if (ctx.map) {
+				kvfree(ctx.map);
+				ctx.map = 0;
+			}
 			if (ret)
 				do_exit(125 << 8);
 			native_resume_emulation(n, &ctx);
@@ -439,7 +440,7 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
 		native_signal_ready(current->signal);
 out:
 	if (ctx.map)
-		native_buffer_unmap(ctx.map, ctx.length);
+		kvfree(ctx.map);
 	return ret;
 }
 #endif

@@ -76,11 +76,7 @@ static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool 
 	if (send && !stream) {
 		if (size > UKN_DATA_SIZE)
 			return -EMSGSIZE;
-		if (accessible < size)
-			return -EFAULT;
 	}
-	if (send || (stream && !discard))
-		len = accessible;
 	vec.iov_len = len;
 	if (sock->file->f_flags & O_NONBLOCK)
 		flags |= MSG_DONTWAIT;
@@ -102,6 +98,19 @@ static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool 
 			return ret;
 		msg.msg_flags = flags;
 		wire->copied = 0;
+		if (accessible != len) {
+			struct uk_native_user_io user;
+
+			ret = uk_native_user_iter_init(&user, true, slot->data, len,
+						       accessible, NULL, 1);
+			if (ret)
+				return ret;
+			msg.msg_iter = user.iter;
+			msg.msg_control_is_user = false;
+			ret = sock_sendmsg(sock, &msg);
+			uk_native_user_iter_exit(&user);
+			return ret;
+		}
 		return kernel_sendmsg(sock, &msg, &vec, 1, len);
 	}
 
@@ -116,7 +125,24 @@ static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool 
 		msg.msg_control = wire->control;
 		msg.msg_controllen = control;
 	}
-	ret = kernel_recvmsg(sock, &msg, &vec, 1, len, flags);
+	if (accessible != len) {
+		struct uk_native_user_io user;
+
+		ret = uk_native_user_iter_init(&user, false, slot->data, len,
+					       accessible, NULL, 1);
+		if (ret)
+			return ret;
+		msg.msg_iter = user.iter;
+		msg.msg_control_is_user = false;
+		ret = sock_recvmsg(sock, &msg, flags);
+		if (ret > 0 && !discard &&
+		    uk_native_user_iter_copyout(&user, slot->data,
+					       min_t(size_t, len, ret)))
+			ret = -EFAULT;
+		uk_native_user_iter_exit(&user);
+	} else {
+		ret = kernel_recvmsg(sock, &msg, &vec, 1, len, flags);
+	}
 	if (ret < 0)
 		return ret;
 	copied = discard ? 0 : min_t(size_t, len, ret);

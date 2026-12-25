@@ -21,6 +21,7 @@
 #include <linux/fcntl.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/personality.h>
 #include <linux/pagemap.h>
@@ -130,7 +131,7 @@ mnt_drop_write_and_out:
 }
 EXPORT_SYMBOL_GPL(vfs_truncate);
 
-int ksys_truncate(const char __user *pathname, loff_t length)
+static int ksys_truncate_name(struct filename *name, loff_t length)
 {
 	unsigned int lookup_flags = LOOKUP_FOLLOW;
 	struct path path;
@@ -139,7 +140,6 @@ int ksys_truncate(const char __user *pathname, loff_t length)
 	if (length < 0)	/* sorry, but loff_t says... */
 		return -EINVAL;
 
-	CLASS(filename, name)(pathname);
 #ifdef CONFIG_KW_NATIVE
 	error = kwfile_route(AT_FDCWD, name, false);
 	if (error)
@@ -166,6 +166,24 @@ retry:
 	}
 	return error;
 }
+
+int ksys_truncate(const char __user *pathname, loff_t length)
+{
+	CLASS(filename, name)(pathname);
+
+	return ksys_truncate_name(name, length);
+}
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_truncate(const char *path, loff_t length)
+{
+	CLASS(filename_kernel_maybe_null, name)(path, 0);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+
+	return ksys_truncate_name(name, length);
+}
+#endif
 
 SYSCALL_DEFINE2(truncate, const char __user *, path, long, length)
 {
@@ -485,7 +503,7 @@ static const struct cred *access_override_creds(void)
 	return override_creds(override_cred);
 }
 
-static int do_faccessat(int dfd, const char __user *filename, int mode, int flags)
+static int do_faccessat(int dfd, struct filename *name, int mode, int flags)
 {
 	struct path path;
 	struct inode *inode;
@@ -508,7 +526,6 @@ static int do_faccessat(int dfd, const char __user *filename, int mode, int flag
 			return -ENOMEM;
 	}
 
-	CLASS(filename_uflags, name)(filename, flags);
 #ifdef CONFIG_KW_NATIVE
 	res = kwfile_route(dfd, name, false);
 	if (res) {
@@ -574,26 +591,41 @@ out:
 
 SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
 {
-	return do_faccessat(dfd, filename, mode, 0);
+	CLASS(filename, name)(filename);
+	return do_faccessat(dfd, name, mode, 0);
 }
 
 SYSCALL_DEFINE4(faccessat2, int, dfd, const char __user *, filename, int, mode,
 		int, flags)
 {
-	return do_faccessat(dfd, filename, mode, flags);
+	CLASS(filename_uflags, name)(filename, flags);
+	return do_faccessat(dfd, name, mode, flags);
 }
 
 SYSCALL_DEFINE2(access, const char __user *, filename, int, mode)
 {
-	return do_faccessat(AT_FDCWD, filename, mode, 0);
+	CLASS(filename, name)(filename);
+	return do_faccessat(AT_FDCWD, name, mode, 0);
 }
 
-SYSCALL_DEFINE1(chdir, const char __user *, filename)
+#ifdef CONFIG_KW_NATIVE
+int uk_native_faccessat(int dfd, const char *path, int mode, int flags)
+{
+	CLASS(filename_kernel_maybe_null, name)(path, flags);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+
+	if (!name)
+		name = getname_kernel("");
+	return do_faccessat(dfd, name, mode, flags);
+}
+#endif
+
+static int do_chdir(struct filename *name)
 {
 	struct path path;
 	int error;
 	unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_DIRECTORY;
-	CLASS(filename, name)(filename);
 #ifdef CONFIG_KW_NATIVE
 	error = kwfile_route(AT_FDCWD, name, false);
 	if (error)
@@ -621,6 +653,24 @@ retry:
 	}
 	return error;
 }
+
+SYSCALL_DEFINE1(chdir, const char __user *, filename)
+{
+	CLASS(filename, name)(filename);
+
+	return do_chdir(name);
+}
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_chdir(const char *path)
+{
+	CLASS(filename_kernel_maybe_null, name)(path, 0);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+
+	return do_chdir(name);
+}
+#endif
 
 SYSCALL_DEFINE1(fchdir, unsigned int, fd)
 {
@@ -775,7 +825,7 @@ SYSCALL_DEFINE2(fchmod, unsigned int, fd, umode_t, mode)
 	return vfs_fchmod(fd_file(f), mode);
 }
 
-static int do_fchmodat(int dfd, const char __user *filename, umode_t mode,
+static int do_fchmodat(int dfd, struct filename *name, umode_t mode,
 		       unsigned int flags)
 {
 	struct path path;
@@ -786,7 +836,6 @@ static int do_fchmodat(int dfd, const char __user *filename, umode_t mode,
 		return -EINVAL;
 
 	lookup_flags = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW;
-	CLASS(filename_uflags, name)(filename, flags);
 #ifdef CONFIG_KW_NATIVE
 	error = kwfile_route(dfd, name, false);
 	if (error)
@@ -817,19 +866,35 @@ retry:
 SYSCALL_DEFINE4(fchmodat2, int, dfd, const char __user *, filename,
 		umode_t, mode, unsigned int, flags)
 {
-	return do_fchmodat(dfd, filename, mode, flags);
+	CLASS(filename_uflags, name)(filename, flags);
+	return do_fchmodat(dfd, name, mode, flags);
 }
 
 SYSCALL_DEFINE3(fchmodat, int, dfd, const char __user *, filename,
 		umode_t, mode)
 {
-	return do_fchmodat(dfd, filename, mode, 0);
+	CLASS(filename, name)(filename);
+	return do_fchmodat(dfd, name, mode, 0);
 }
 
 SYSCALL_DEFINE2(chmod, const char __user *, filename, umode_t, mode)
 {
-	return do_fchmodat(AT_FDCWD, filename, mode, 0);
+	CLASS(filename, name)(filename);
+	return do_fchmodat(AT_FDCWD, name, mode, 0);
 }
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_fchmodat(int dfd, const char *path, umode_t mode, unsigned int flags)
+{
+	CLASS(filename_kernel_maybe_null, name)(path, flags);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+
+	if (!name)
+		name = getname_kernel("");
+	return do_fchmodat(dfd, name, mode, flags);
+}
+#endif
 
 /*
  * Check whether @kuid is valid and if so generate and set vfsuid_t in
@@ -909,7 +974,7 @@ retry_deleg:
 	return error;
 }
 
-int do_fchownat(int dfd, const char __user *filename, uid_t user, gid_t group,
+int do_fchownat(int dfd, struct filename *name, uid_t user, gid_t group,
 		int flag)
 {
 	struct path path;
@@ -920,7 +985,6 @@ int do_fchownat(int dfd, const char __user *filename, uid_t user, gid_t group,
 		return -EINVAL;
 
 	lookup_flags = (flag & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW;
-	CLASS(filename_uflags, name)(filename, flag);
 #ifdef CONFIG_KW_NATIVE
 	error = kwfile_route(dfd, name, false);
 	if (error)
@@ -955,19 +1019,34 @@ retry:
 SYSCALL_DEFINE5(fchownat, int, dfd, const char __user *, filename, uid_t, user,
 		gid_t, group, int, flag)
 {
-	return do_fchownat(dfd, filename, user, group, flag);
+	CLASS(filename_uflags, name)(filename, flag);
+	return do_fchownat(dfd, name, user, group, flag);
 }
 
 SYSCALL_DEFINE3(chown, const char __user *, filename, uid_t, user, gid_t, group)
 {
-	return do_fchownat(AT_FDCWD, filename, user, group, 0);
+	CLASS(filename, name)(filename);
+	return do_fchownat(AT_FDCWD, name, user, group, 0);
 }
 
 SYSCALL_DEFINE3(lchown, const char __user *, filename, uid_t, user, gid_t, group)
 {
-	return do_fchownat(AT_FDCWD, filename, user, group,
-			   AT_SYMLINK_NOFOLLOW);
+	CLASS(filename, name)(filename);
+	return do_fchownat(AT_FDCWD, name, user, group, AT_SYMLINK_NOFOLLOW);
 }
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_fchownat(int dfd, const char *path, uid_t user, gid_t group, int flags)
+{
+	CLASS(filename_kernel_maybe_null, name)(path, flags);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+
+	if (!name)
+		name = getname_kernel("");
+	return do_fchownat(dfd, name, user, group, flags);
+}
+#endif
 
 int vfs_fchown(struct file *file, uid_t user, gid_t group)
 {

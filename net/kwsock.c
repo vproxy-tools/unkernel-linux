@@ -441,9 +441,19 @@ static int kwsock_getname(struct socket *sock, struct sockaddr *addr, int peer)
 	return kwsock_name(sock->sk, addr, &req.result.addr);
 }
 
-static int kwsock_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
+int kwsock_readable_bytes(struct socket *sock, int *value)
 {
 	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_READABLE_BYTES };
+	int rc = kwsock_call(sock, &req);
+
+	if (rc < 0)
+		return rc;
+	*value = rc;
+	return 0;
+}
+
+static int kwsock_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
+{
 	int rc;
 
 	switch (cmd) {
@@ -462,8 +472,12 @@ static int kwsock_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg
 	default:
 		return -ENOIOCTLCMD;
 	}
-	rc = kwsock_call(sock, &req);
-	return rc < 0 ? rc : put_user(rc, (int __user *)arg);
+	{
+		int value;
+
+		rc = kwsock_readable_bytes(sock, &value);
+		return rc < 0 ? rc : put_user(value, (int __user *)arg);
+	}
 }
 
 /* Each host attempt refreshes the snapshot and rearms missing directions

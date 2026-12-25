@@ -15,10 +15,14 @@
 #include <linux/security.h>
 #include <linux/export.h>
 #include <linux/syscalls.h>
+#include <linux/sched/signal.h>
 #include <linux/pagemap.h>
 #include <linux/splice.h>
 #include <linux/compat.h>
 #include <linux/mount.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/filelock.h>
 #include "internal.h"
@@ -875,6 +879,235 @@ static ssize_t do_loop_readv_writev(struct file *filp, struct iov_iter *iter,
 	return ret;
 }
 
+#ifdef CONFIG_KW_NATIVE
+static int uk_native_user_map(struct iovec *vec, unsigned long *area,
+			      size_t *area_len, bool write, const void *buffer,
+			      size_t count, size_t valid)
+{
+	size_t pages = PAGE_ALIGN(valid);
+	size_t map_len = pages + count - valid;
+	unsigned long mapped, user;
+	int ret = 0;
+
+	*area = 0;
+	*area_len = 0;
+	vec->iov_base = NULL;
+	vec->iov_len = count;
+	if (!count)
+		return 0;
+	mapped = vm_mmap(NULL, 0, map_len, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	if (IS_ERR_VALUE(mapped))
+		return mapped;
+	if (valid < count) {
+		user = vm_mmap(NULL, mapped + pages, count - valid, PROT_NONE,
+			       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
+		if (IS_ERR_VALUE(user)) {
+			ret = user;
+			goto error;
+		}
+	}
+	user = mapped + pages - valid;
+	if (write && valid && copy_to_user((void __user *)user, buffer, valid)) {
+		ret = -EFAULT;
+		goto error;
+	}
+	vec->iov_base = (void __user *)user;
+	*area = mapped;
+	*area_len = map_len;
+	return 0;
+error:
+	vm_munmap(mapped, map_len);
+	return ret;
+}
+
+void uk_native_user_iter_exit(struct uk_native_user_io *io)
+{
+	u32 i;
+
+	if (!io->allocation)
+		return;
+	for (i = 0; i < io->segments; i++) {
+		if (io->area_lens[i])
+			vm_munmap(io->areas[i], io->area_lens[i]);
+	}
+	kfree(io->allocation);
+	memset(io, 0, sizeof(*io));
+}
+
+int uk_native_user_iter_init(struct uk_native_user_io *io, bool write,
+			     const void *buffer, size_t len, size_t available,
+			     const u32 *lengths, u32 segments)
+{
+	size_t size = segments * (sizeof(*io->vectors) + sizeof(*io->areas) +
+				 sizeof(*io->area_lens));
+	size_t offset = 0;
+	u32 i;
+	int ret = 0;
+
+	memset(io, 0, sizeof(*io));
+	if (!segments || segments > UIO_MAXIOV)
+		return -EINVAL;
+	io->allocation = kzalloc(size, GFP_KERNEL);
+	if (!io->allocation)
+		return -ENOMEM;
+	io->vectors = io->allocation;
+	io->areas = (void *)(io->vectors + segments);
+	io->area_lens = (void *)(io->areas + segments);
+	io->segments = segments;
+	for (i = 0; i < segments && offset < len; i++) {
+		size_t count = min_t(size_t, lengths ? lengths[i] : len,
+				     len - offset);
+		size_t valid = min_t(size_t, count,
+				     available > offset ? available - offset : 0);
+
+		ret = uk_native_user_map(&io->vectors[i], &io->areas[i],
+					 &io->area_lens[i], write, buffer + offset,
+					 count, valid);
+		if (ret)
+			goto error;
+		offset += count;
+	}
+	if (offset != len) {
+		ret = -EPROTO;
+		goto error;
+	}
+	iov_iter_init(&io->iter, write ? ITER_SOURCE : ITER_DEST,
+		      io->vectors, segments, len);
+	return 0;
+error:
+	uk_native_user_iter_exit(io);
+	return ret;
+}
+
+int uk_native_user_iter_copyout(struct uk_native_user_io *io, void *buffer,
+				size_t len)
+{
+	size_t done = 0;
+	u32 i;
+
+	for (i = 0; i < io->segments && done < len; i++) {
+		size_t count = min_t(size_t, io->vectors[i].iov_len, len - done);
+
+		if (count && copy_from_user(buffer + done, io->vectors[i].iov_base,
+					    count))
+			return -EFAULT;
+		done += count;
+	}
+	return done == len ? 0 : -EFAULT;
+}
+
+ssize_t uk_native_fault_vfs_io(struct file *file, bool write, void *buffer,
+			       size_t len, size_t available, const u32 *lengths,
+			       u32 segments, loff_t *ppos, u32 flags, bool force)
+{
+	struct uk_native_user_io io;
+	ssize_t result;
+
+	result = uk_native_user_iter_init(&io, write, buffer, len, available,
+					  lengths, segments);
+	if (result)
+		return result;
+	if (write)
+		result = uk_native_vfs_iter_write(file, &io.iter, ppos, flags, force);
+	else
+		result = uk_native_vfs_iter_read(file, &io.iter, ppos, flags, force);
+	if (!write && result > 0 && uk_native_user_iter_copyout(&io, buffer, result))
+		result = -EFAULT;
+	uk_native_user_iter_exit(&io);
+	return result;
+}
+
+/* Traditional file operations require real guest user pointers. Keep a
+ * temporary guest mapping for these non-hot paths instead of converting
+ * each proc implementation to iterators with subtly different fault rules.
+ */
+ssize_t uk_native_legacy_io(struct file *file, bool write, void *buffer,
+			    size_t len, size_t available, const u32 *lengths,
+			    u32 segments, loff_t *ppos, int flags)
+{
+	ssize_t done = 0;
+	u32 segment = 0;
+	ssize_t ret;
+
+	if (lengths && !len)
+		return 0;
+	ret = rw_verify_area(write ? WRITE : READ, file, ppos, len);
+	if (ret < 0)
+		return ret;
+	if (flags & ~RWF_HIPRI)
+		return -EOPNOTSUPP;
+	if (!len) {
+		if (write)
+			ret = file->f_op->write(file, NULL, 0, ppos);
+		else
+			ret = file->f_op->read(file, NULL, 0, ppos);
+		if (ret >= 0) {
+			if (write)
+				fsnotify_modify(file);
+			else
+				fsnotify_access(file);
+		}
+		return ret;
+	}
+	while (done < len && segment < segments) {
+		size_t count = min_t(size_t, lengths ? lengths[segment] : len,
+				     len - done);
+		size_t valid = min_t(size_t, count,
+				     available > done ? available - done : 0);
+		struct iovec vec;
+		unsigned long area;
+		size_t area_len;
+
+		if (!count) {
+			if (write)
+				ret = file->f_op->write(file, NULL, 0, ppos);
+			else
+				ret = file->f_op->read(file, NULL, 0, ppos);
+			if (ret < 0)
+				goto out;
+			done += ret;
+			segment++;
+			if (ret)
+				break;
+			while (segment < segments && !lengths[segment])
+				segment++;
+			continue;
+		}
+		ret = uk_native_user_map(&vec, &area, &area_len, write, buffer + done,
+					 count, valid);
+		if (ret)
+			goto out;
+		if (write)
+			ret = file->f_op->write(file, vec.iov_base, count, ppos);
+		else
+			ret = file->f_op->read(file, vec.iov_base, count, ppos);
+		if (!write && ret > 0 &&
+		    copy_from_user(buffer + done, vec.iov_base, ret))
+			ret = -EFAULT;
+		vm_munmap(area, area_len);
+		if (ret < 0)
+			goto out;
+		done += ret;
+		segment++;
+		if (ret != count)
+			break;
+		while (segment < segments && !lengths[segment])
+			segment++;
+	}
+out:
+	if (ret < 0 && !done)
+		done = ret;
+	if (!IS_ERR_VALUE(done)) {
+		if (write)
+			fsnotify_modify(file);
+		else
+			fsnotify_access(file);
+	}
+	return done;
+}
+#endif
+
 ssize_t vfs_iocb_iter_read(struct file *file, struct kiocb *iocb,
 			   struct iov_iter *iter)
 {
@@ -903,8 +1136,8 @@ out:
 }
 EXPORT_SYMBOL(vfs_iocb_iter_read);
 
-ssize_t vfs_iter_read(struct file *file, struct iov_iter *iter, loff_t *ppos,
-		      rwf_t flags)
+static ssize_t vfs_iter_read_common(struct file *file, struct iov_iter *iter,
+				    loff_t *ppos, u32 flags, bool force)
 {
 	size_t tot_len;
 	ssize_t ret = 0;
@@ -917,7 +1150,7 @@ ssize_t vfs_iter_read(struct file *file, struct iov_iter *iter, loff_t *ppos,
 		return -EINVAL;
 
 	tot_len = iov_iter_count(iter);
-	if (!tot_len)
+	if (!tot_len && !force)
 		goto out;
 	ret = rw_verify_area(READ, file, ppos, tot_len);
 	if (ret < 0)
@@ -930,6 +1163,20 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL(vfs_iter_read);
+
+ssize_t vfs_iter_read(struct file *file, struct iov_iter *iter, loff_t *ppos,
+		      rwf_t flags)
+{
+	return vfs_iter_read_common(file, iter, ppos, flags, false);
+}
+
+#ifdef CONFIG_KW_NATIVE
+ssize_t uk_native_vfs_iter_read(struct file *file, struct iov_iter *iter,
+				loff_t *ppos, u32 flags, bool force)
+{
+	return vfs_iter_read_common(file, iter, ppos, flags, force);
+}
+#endif
 
 /*
  * Caller is responsible for calling kiocb_end_write() on completion
@@ -966,8 +1213,8 @@ ssize_t vfs_iocb_iter_write(struct file *file, struct kiocb *iocb,
 }
 EXPORT_SYMBOL(vfs_iocb_iter_write);
 
-ssize_t vfs_iter_write(struct file *file, struct iov_iter *iter, loff_t *ppos,
-		       rwf_t flags)
+static ssize_t vfs_iter_write_common(struct file *file, struct iov_iter *iter,
+				     loff_t *ppos, u32 flags, bool force)
 {
 	size_t tot_len;
 	ssize_t ret;
@@ -980,7 +1227,7 @@ ssize_t vfs_iter_write(struct file *file, struct iov_iter *iter, loff_t *ppos,
 		return -EINVAL;
 
 	tot_len = iov_iter_count(iter);
-	if (!tot_len)
+	if (!tot_len && !force)
 		return 0;
 
 	ret = rw_verify_area(WRITE, file, ppos, tot_len);
@@ -996,6 +1243,20 @@ ssize_t vfs_iter_write(struct file *file, struct iov_iter *iter, loff_t *ppos,
 	return ret;
 }
 EXPORT_SYMBOL(vfs_iter_write);
+
+ssize_t vfs_iter_write(struct file *file, struct iov_iter *iter, loff_t *ppos,
+		       rwf_t flags)
+{
+	return vfs_iter_write_common(file, iter, ppos, flags, false);
+}
+
+#ifdef CONFIG_KW_NATIVE
+ssize_t uk_native_vfs_iter_write(struct file *file, struct iov_iter *iter,
+				 loff_t *ppos, u32 flags, bool force)
+{
+	return vfs_iter_write_common(file, iter, ppos, flags, force);
+}
+#endif
 
 static ssize_t vfs_readv(struct file *file, const struct iovec __user *vec,
 			 unsigned long vlen, loff_t *pos, rwf_t flags)
@@ -1399,6 +1660,13 @@ static ssize_t do_sendfile(int out_fd, int in_fd, loff_t *ppos,
 	return retval;
 }
 
+#ifdef CONFIG_KW_NATIVE
+ssize_t uk_native_sendfile(int out_fd, int in_fd, loff_t *ppos, size_t count)
+{
+	return do_sendfile(out_fd, in_fd, ppos, count, 0);
+}
+#endif
+
 SYSCALL_DEFINE4(sendfile, int, out_fd, int, in_fd, off_t __user *, offset, size_t, count)
 {
 	loff_t pos;
@@ -1724,7 +1992,11 @@ int generic_write_check_limits(struct file *file, loff_t pos, loff_t *count)
 
 	if (limit != RLIM_INFINITY) {
 		if (pos >= limit) {
+#ifdef CONFIG_KW_NATIVE
+			uk_native_self_signal(SIGXFSZ);
+#else
 			send_sig(SIGXFSZ, current, 0);
+#endif
 			return -EFBIG;
 		}
 		*count = min(*count, limit - pos);

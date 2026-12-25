@@ -4029,6 +4029,22 @@ int sock_common_getsockopt(struct socket *sock, int level, int optname,
 }
 EXPORT_SYMBOL(sock_common_getsockopt);
 
+int sock_common_getsockopt_sockptr(struct socket *sock, int level, int optname,
+				   sockptr_t optval, sockptr_t optlen)
+{
+	struct sock *sk = sock->sk;
+	const struct proto *prot = READ_ONCE(sk->sk_prot);
+
+	/* IPV6_ADDRFORM can change sk->sk_prot under us. */
+	if (prot->getsockopt_sockptr)
+		return prot->getsockopt_sockptr(sk, level, optname, optval, optlen);
+	if (WARN_ONCE(optval.is_kernel || optlen.is_kernel,
+		      "Invalid argument type"))
+		return -EOPNOTSUPP;
+	return prot->getsockopt(sk, level, optname, optval.user, optlen.user);
+}
+EXPORT_SYMBOL(sock_common_getsockopt_sockptr);
+
 int sock_common_recvmsg(struct socket *sock, struct msghdr *msg, size_t size,
 			int flags)
 {

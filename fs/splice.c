@@ -35,6 +35,7 @@
 #include <linux/gfp.h>
 #include <linux/net.h>
 #include <linux/socket.h>
+#include <asm/native.h>
 #include <linux/sched/signal.h>
 
 #include "internal.h"
@@ -1394,28 +1395,38 @@ ssize_t do_splice(struct file *in, loff_t *off_in, struct file *out,
 	return ret;
 }
 
-static ssize_t __do_splice(struct file *in, loff_t __user *off_in,
-			   struct file *out, loff_t __user *off_out,
-			   size_t len, unsigned int flags)
+static int splice_prepare(struct file *in, struct file *out, bool off_in, bool off_out)
 {
-	struct pipe_inode_info *ipipe;
-	struct pipe_inode_info *opipe;
-	loff_t offset, *__off_in = NULL, *__off_out = NULL;
-	ssize_t ret;
-
-	ipipe = get_pipe_info(in, true);
-	opipe = get_pipe_info(out, true);
-
-	if (ipipe) {
+	if (get_pipe_info(in, true)) {
 		if (off_in)
 			return -ESPIPE;
 		pipe_clear_nowait(in);
 	}
-	if (opipe) {
+	if (get_pipe_info(out, true)) {
 		if (off_out)
 			return -ESPIPE;
 		pipe_clear_nowait(out);
 	}
+	return 0;
+}
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_splice_prepare(struct file *in, struct file *out, bool off_in, bool off_out)
+{
+	return splice_prepare(in, out, off_in, off_out);
+}
+#endif
+
+static ssize_t __do_splice(struct file *in, loff_t __user *off_in,
+			   struct file *out, loff_t __user *off_out,
+			   size_t len, unsigned int flags)
+{
+	loff_t offset, *__off_in = NULL, *__off_out = NULL;
+	ssize_t ret;
+
+	ret = splice_prepare(in, out, off_in != NULL, off_out != NULL);
+	if (ret)
+		return ret;
 
 	if (off_out) {
 		if (copy_from_user(&offset, off_out, sizeof(loff_t)))

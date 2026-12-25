@@ -236,6 +236,8 @@ struct proto_ops {
 				      unsigned int optlen);
 	int		(*getsockopt)(struct socket *sock, int level,
 				      int optname, char __user *optval, int __user *optlen);
+	int		(*getsockopt_sockptr)(struct socket *sock, int level,
+				      int optname, sockptr_t optval, sockptr_t optlen);
 	int		(*getsockopt_iter)(struct socket *sock, int level,
 					   int optname, sockopt_t *opt);
 	void		(*show_fdinfo)(struct seq_file *m, struct socket *sock);

@@ -13,6 +13,7 @@
 #include <linux/errno.h>
 #include <linux/stat.h>
 #include <linux/file.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/fsnotify.h>
 #include <linux/dirent.h>
@@ -386,8 +387,8 @@ efault:
 	return false;
 }
 
-SYSCALL_DEFINE3(getdents64, unsigned int, fd,
-		struct linux_dirent64 __user *, dirent, unsigned int, count)
+static long do_getdents64(unsigned int fd, struct linux_dirent64 __user *dirent,
+			  unsigned int count)
 {
 	CLASS(fd_pos, f)(fd);
 	struct getdents_callback64 buf = {
@@ -416,6 +417,130 @@ SYSCALL_DEFINE3(getdents64, unsigned int, fd,
 	}
 	return error;
 }
+
+SYSCALL_DEFINE3(getdents64, unsigned int, fd,
+		struct linux_dirent64 __user *, dirent, unsigned int, count)
+{
+	return do_getdents64(fd, dirent, count);
+}
+
+#ifdef CONFIG_KW_NATIVE
+struct native_getdents_callback {
+	struct dir_context ctx;
+	struct linux_dirent64 *current_dir;
+	int prev_reclen;
+	int error;
+};
+
+static bool native_filldir64(struct dir_context *ctx, const char *name, int namlen,
+			     loff_t offset, u64 ino, unsigned int d_type)
+{
+	struct native_getdents_callback *buf =
+		container_of(ctx, struct native_getdents_callback, ctx);
+	struct linux_dirent64 *dirent, *prev;
+	int reclen = ALIGN(offsetof(struct linux_dirent64, d_name) + namlen + 1,
+			   sizeof(u64));
+	int prev_reclen = buf->prev_reclen;
+	unsigned int flags = d_type;
+
+	d_type &= S_DT_MASK;
+	buf->error = verify_dirent_name(name, namlen);
+	if (unlikely(buf->error))
+		return false;
+	buf->error = -EINVAL;
+	if (reclen > ctx->count)
+		return false;
+	if (!(flags & FILLDIR_FLAG_NOINTR) && prev_reclen && signal_pending(current))
+		return false;
+	dirent = buf->current_dir;
+	prev = (void *)dirent - prev_reclen;
+	if (prev_reclen)
+		prev->d_off = offset;
+	memset(dirent, 0, reclen);
+	dirent->d_ino = ino;
+	dirent->d_reclen = reclen;
+	dirent->d_type = d_type;
+	memcpy(dirent->d_name, name, namlen);
+	dirent->d_name[namlen] = 0;
+	buf->prev_reclen = reclen;
+	buf->current_dir = (void *)dirent + reclen;
+	ctx->count -= reclen;
+	return true;
+}
+
+static int native_getdents_copy_len(struct uk_native_user_io *io, size_t result,
+				    u32 *copied)
+{
+	struct linux_dirent64 __user *base = io->vectors[0].iov_base;
+	size_t offset = 0, last = 0;
+	unsigned int reclen = 0, len;
+
+	while (offset < result) {
+		struct linux_dirent64 __user *entry = (void __user *)base + offset;
+
+		if (get_user(reclen, &entry->d_reclen) ||
+		    reclen <= offsetof(struct linux_dirent64, d_name) ||
+		    reclen > result - offset)
+			return -EFAULT;
+		last = offset;
+		offset += reclen;
+	}
+	if (!reclen)
+		return -EFAULT;
+	len = strnlen_user((void __user *)base + last +
+			   offsetof(struct linux_dirent64, d_name),
+			   reclen - offsetof(struct linux_dirent64, d_name));
+	if (!len)
+		return -EFAULT;
+	*copied = last + offsetof(struct linux_dirent64, d_name) + len;
+	return 0;
+}
+
+long uk_native_fault_getdents64(unsigned int fd, void *buffer, size_t count,
+				size_t available, u32 *copied)
+{
+	struct uk_native_user_io io;
+	long result;
+
+	result = uk_native_user_iter_init(&io, false, buffer, count, available,
+					  NULL, 1);
+	if (result)
+		return result;
+	result = do_getdents64(fd, io.vectors[0].iov_base, count);
+	if (result > 0) {
+		if (native_getdents_copy_len(&io, result, copied) ||
+		    uk_native_user_iter_copyout(&io, buffer, *copied))
+			result = -EFAULT;
+	}
+	uk_native_user_iter_exit(&io);
+	return result;
+}
+
+long uk_native_getdents64(unsigned int fd, void *dirent, size_t count)
+{
+	CLASS(fd_pos, f)(fd);
+	struct native_getdents_callback buf = {
+		.ctx.actor = native_filldir64,
+		.ctx.count = count,
+		.ctx.dt_flags_mask = FILLDIR_FLAG_NOINTR,
+		.current_dir = dirent,
+	};
+	long error;
+
+	if (fd_empty(f))
+		return -EBADF;
+	error = iterate_dir(fd_file(f), &buf.ctx);
+	if (error >= 0)
+		error = buf.error;
+	if (buf.prev_reclen) {
+		struct linux_dirent64 *last = (void *)buf.current_dir - buf.prev_reclen;
+
+		last->d_off = buf.ctx.pos;
+		error = count - buf.ctx.count;
+	}
+	return error;
+}
+#endif
 
 #ifdef CONFIG_COMPAT
 struct compat_old_linux_dirent {

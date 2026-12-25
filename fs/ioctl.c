@@ -24,6 +24,7 @@
 #include <linux/fileattr.h>
 
 #include "internal.h"
+#include "kwfile.h"
 
 #include <asm/ioctls.h>
 
@@ -547,6 +548,13 @@ static int do_vfs_ioctl(struct file *filp, unsigned int fd,
 		return ioctl_file_dedupe_range(filp, argp);
 
 	case FIONREAD:
+		if (kwfile_is_host(filp)) {
+			int left, ret = kwfile_fionread(filp, &left);
+
+			if (ret)
+				return ret;
+			return put_user(left, (int __user *)argp);
+		}
 		if (!S_ISREG(inode->i_mode) || IS_ANON_FILE(inode))
 			return vfs_ioctl(filp, cmd, arg);
 

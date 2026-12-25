@@ -809,6 +809,8 @@ int do_ip_getsockopt(struct sock *sk, int level, int optname,
 		     sockptr_t optval, sockptr_t optlen);
 int ip_getsockopt(struct sock *sk, int level, int optname, char __user *optval,
 		  int __user *optlen);
+int ip_getsockopt_sockptr(struct sock *sk, int level, int optname,
+			  sockptr_t optval, sockptr_t optlen);
 int ip_ra_control(struct sock *sk, unsigned char on,
 		  void (*destructor)(struct sock *));
 

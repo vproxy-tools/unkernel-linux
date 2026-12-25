@@ -14,24 +14,15 @@
 #include "native_rights.h"
 #include "native_msg.h"
 
-/* Keep the address and its length in the thread's private metadata page.
+/* Copy a properly aligned kernel socket address into the wire slot.
  * The host applies the caller's capacity only after the operation succeeds.
  */
-struct native_address {
-	struct sockaddr_storage addr;
-	int len;
-};
-
-static int native_addr_out(struct ukn_sock *out, struct native_address __user *addr)
+static int native_addr_out(struct ukn_sock *out,
+			   const struct sockaddr_storage *addr, int len)
 {
-	int len;
-
-	if (get_user(len, &addr->len))
-		return -EFAULT;
 	if (len < 0 || len > sizeof(out->addr))
 		return -EIO;
-	if (len && copy_from_user(out->addr, &addr->addr, len))
-		return -EFAULT;
+	memcpy(out->addr, addr, len);
 	out->addrlen = len;
 	return 0;
 }
@@ -39,29 +30,36 @@ static int native_addr_out(struct ukn_sock *out, struct native_address __user *a
 static long native_socket_name(struct native_task *n, struct ukn_slot *slot, int nr,
 			       bool *push_meta)
 {
-	struct native_address __user *addr = n->buffer + UKN_DATA_SIZE;
+	struct sockaddr_storage addr = {};
 	unsigned int fd = READ_ONCE(slot->args[0]);
-	unsigned long ptr = (unsigned long)&addr->addr;
+	struct socket *sock;
 	long ret;
 
-	BUILD_BUG_ON(sizeof(*addr) > PAGE_SIZE);
-	BUILD_BUG_ON(sizeof(addr->addr) != sizeof(slot->sock.addr));
+	BUILD_BUG_ON(sizeof(addr) != sizeof(slot->sock.addr));
+	CLASS(fd, ref)(fd);
+	if (fd_empty(ref))
+		return -EBADF;
+	sock = sock_from_file(fd_file(ref));
+	if (!sock)
+		return -ENOTSOCK;
 	if (nr == __NR_bind || nr == __NR_connect) {
 		int len = READ_ONCE(slot->sock.addrlen);
 
-		if (len < 0 || len > sizeof(addr->addr) || len != (int)READ_ONCE(slot->args[2]))
+		if (len < 0 || len > sizeof(addr) || len != (int)READ_ONCE(slot->args[2]))
 			return -EINVAL;
-		if (len && copy_to_user(&addr->addr, slot->sock.addr, len))
-			return -EFAULT;
-		return native_syscall(n, nr, fd, ptr, len, 0);
+		memcpy(&addr, slot->sock.addr, len);
+		if (nr == __NR_bind)
+			return __sys_bind_socket(sock, &addr, len);
+		return connect_socket(sock, &addr, len, sock->file->f_flags);
 	}
 
-	if (put_user(sizeof(addr->addr), &addr->len))
-		return -EFAULT;
-	ret = native_syscall(n, nr, fd, ptr, (unsigned long)&addr->len, 0);
-	if (ret)
+	if (nr == __NR_getsockname)
+		ret = kernel_getsockname(sock, (struct sockaddr *)&addr);
+	else
+		ret = kernel_getpeername(sock, (struct sockaddr *)&addr);
+	if (ret < 0)
 		return ret;
-	ret = native_addr_out(&slot->sock, addr);
+	ret = native_addr_out(&slot->sock, &addr, ret);
 	if (!ret)
 		*push_meta = true;
 	return ret;
@@ -84,7 +82,8 @@ static int native_accept_copy(struct native_task *n, struct ukn_request *req)
 static long native_socket_install(struct native_task *n, struct ukn_request *req,
 				  struct ukn_slot *slot, int nr)
 {
-	struct native_address __user *addr = n->buffer + UKN_DATA_SIZE;
+	struct sockaddr_storage addr = {};
+	int addrlen = sizeof(addr);
 	bool accept = nr != __NR_socket;
 	bool peer = accept && READ_ONCE(slot->args[1]);
 	int first = READ_ONCE(slot->args[0]); /* socket family or listening fd */
@@ -119,8 +118,6 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 	}
 	if (flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK))
 		return -EINVAL;
-	if (peer && put_user(sizeof(addr->addr), &addr->len))
-		return -EFAULT;
 
 	/* As for open, do not hold the fd mutex over blocking operations. */
 	scoped_guard(mutex, &n->runtime->lock) {
@@ -139,9 +136,8 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 		if (READ_ONCE(n->cancelled) || READ_ONCE(n->exit_status) >= 0)
 			file = ERR_PTR(-EINTR);
 		else
-			file = do_accept(listener, &arg,
-					 peer ? (struct sockaddr __user *)&addr->addr : NULL,
-					 peer ? &addr->len : NULL, flags);
+			file = do_accept_kernel(listener, &arg, peer ? &addr : NULL,
+					 &addrlen, flags);
 		fput(listener);
 	} else {
 		file = __sys_socket_file(first, type, protocol);
@@ -151,7 +147,7 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 		goto release;
 	}
 	if (peer) {
-		ret = native_addr_out(&slot->sock, addr);
+		ret = native_addr_out(&slot->sock, &addr, addrlen);
 		if (!ret)
 			ret = native_accept_copy(n, req);
 		if (ret) {
@@ -206,10 +202,9 @@ static long native_socket_option(struct native_task *n, const struct ukn_request
 	int level = READ_ONCE(slot->args[1]);
 	int name = READ_ONCE(slot->args[2]);
 	int cap = READ_ONCE(args->addrlen);
-	int __user *size = n->buffer + NATIVE_MAP_SIZE - sizeof(int);
-	void __user *buf = n->buffer;
+	int size = cap;
 	struct socket *sock;
-	int len, ret;
+	int ret;
 
 	if (cap < 0 || cap > UKN_DATA_SIZE)
 		return -EINVAL;
@@ -224,23 +219,18 @@ static long native_socket_option(struct native_task *n, const struct ukn_request
 	if (nr == __NR_setsockopt) {
 		if ((int)READ_ONCE(slot->args[4]) != cap || req->input_len != cap)
 			return -EINVAL;
-		if (cap && copy_to_user(buf, slot->data, cap))
-			return -EFAULT;
-		return do_sock_setsockopt(sock, false, level, name, USER_SOCKPTR(buf), cap);
+		return do_sock_setsockopt(sock, false, level, name,
+					  KERNEL_SOCKPTR(slot->data), cap);
 	}
-	if (clear_user(buf, cap) || put_user(cap, size))
-		return -EFAULT;
-	ret = do_sock_getsockopt(sock, false, level, name, USER_SOCKPTR(buf), USER_SOCKPTR(size));
+	memset(slot->data, 0, cap);
+	ret = do_sock_getsockopt(sock, false, level, name,
+				 KERNEL_SOCKPTR(slot->data), KERNEL_SOCKPTR(&size));
 	if (ret)
 		return ret;
-	if (get_user(len, size))
-		return -EFAULT;
-	if (len < 0 || len > cap)
+	if (size < 0 || size > cap)
 		return -EIO;
-	if (len && copy_from_user(slot->data, buf, len))
-		return -EFAULT;
-	resp->arg = len ? 3 : 0;
-	resp->len = len;
+	resp->arg = size ? 3 : 0;
+	resp->len = size;
 	return 0;
 }
 
@@ -263,10 +253,11 @@ static long native_socket_io(struct native_task *n, struct ukn_request *req,
 	};
 	struct sockaddr_storage addr = {};
 	struct msghdr msg = {};
+	struct kvec vec = { .iov_base = slot->data, .iov_len = len };
 	struct socket *sock;
 	u32 original = req->nr;
 	bool stream, discard;
-	size_t done;
+	size_t done, available;
 	long ret;
 
 	if (req->prepared) {
@@ -308,16 +299,21 @@ static long native_socket_io(struct native_task *n, struct ukn_request *req,
 			return -EOPNOTSUPP;
 		if (!stream && orig_len > UKN_DATA_SIZE)
 			return -EMSGSIZE;
-		if (req->result < 0 || (!stream && req->result != len))
-			return -EFAULT;
-		len = req->result;
-		if (len && copy_to_user(n->buffer, slot->data, len))
-			return -EFAULT;
-		/* Input is in the Guest user buffer; free transport frame before blocking send. */
-		native_free_frame(n->frame, sizeof(*n->frame));
-		n->frame = NULL;
-		iov_iter_ubuf(&msg.msg_iter, ITER_SOURCE, n->buffer, len);
+		available = (req->result < 0 || (len && !req->result)) ? 0 : req->result;
 		msg.msg_flags = flags & ~MSG_INTERNAL_SENDMSG_FLAGS;
+		if (available != len) {
+			struct uk_native_user_io user;
+
+			ret = uk_native_user_iter_init(&user, true, slot->data, len,
+						       available, NULL, 1);
+			if (ret)
+				return ret;
+			msg.msg_iter = user.iter;
+			ret = sock_sendmsg(sock, &msg);
+			uk_native_user_iter_exit(&user);
+			return ret;
+		}
+		iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &vec, 1, len);
 		return sock_sendmsg(sock, &msg);
 	}
 
@@ -325,15 +321,29 @@ static long native_socket_io(struct native_task *n, struct ukn_request *req,
 	 * when the caller requested only a prefix.
 	 */
 	discard = stream && sock->sk->sk_family != AF_UNIX && (flags & MSG_TRUNC);
-	if (stream && !discard && req->result > 0)
-		len = req->result;
-	iov_iter_ubuf(&msg.msg_iter, ITER_DEST,
-		      req->result < 0 ? n->guard : n->buffer, len);
-	ret = sock_recvmsg(sock, &msg, flags);
+	available = req->result > 0 ? req->result : 0;
+	if (available != len) {
+		struct uk_native_user_io user;
+
+		ret = uk_native_user_iter_init(&user, false, slot->data, len,
+					       available, NULL, 1);
+		if (ret)
+			return ret;
+		msg.msg_iter = user.iter;
+		ret = sock_recvmsg(sock, &msg, flags);
+		if (ret > 0 && !discard &&
+		    uk_native_user_iter_copyout(&user, slot->data,
+					       min_t(size_t, len, ret)))
+			ret = -EFAULT;
+		uk_native_user_iter_exit(&user);
+	} else {
+		iov_iter_kvec(&msg.msg_iter, ITER_DEST, &vec, 1, len);
+		ret = sock_recvmsg(sock, &msg, flags);
+	}
 	if (ret < 0)
 		return ret;
 	done = discard ? 0 : min_t(size_t, len, ret);
-	if (done && ((long)done > req->result || copy_from_user(slot->data, n->buffer, done)))
+	if (done > available)
 		return -EFAULT;
 	if (address) {
 		if (msg.msg_namelen < 0 || msg.msg_namelen > sizeof(addr))

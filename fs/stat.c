@@ -11,6 +11,7 @@
 #include <linux/errno.h>
 #include <linux/file.h>
 #include <linux/highuid.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
 #include <linux/security.h>
@@ -404,6 +405,48 @@ int vfs_fstatat(int dfd, const char __user *filename,
 			 stat, STATX_BASIC_STATS);
 }
 
+#ifdef CONFIG_KW_NATIVE
+static int cp_statx_kernel(const struct kstat *stat, struct statx *buffer);
+
+int uk_native_statat(int dfd, const char *path, int flags, struct kstat *stat)
+{
+	CLASS(filename_kernel_maybe_null, name)(path, flags);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	if (!name && dfd >= 0)
+		return vfs_fstat(dfd, stat);
+	if (!name)
+		name = getname_kernel(".");
+	return vfs_statx(dfd, name, flags | AT_NO_AUTOMOUNT, stat, STATX_BASIC_STATS);
+}
+
+int uk_native_statx(int dfd, const char *path, int flags, u32 mask, struct statx *out)
+{
+	struct kstat stat;
+	CLASS(filename_kernel_maybe_null, name)(path, flags);
+	int error;
+
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+
+	if (mask & STATX__RESERVED)
+		return -EINVAL;
+	if ((flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE)
+		return -EINVAL;
+	mask &= ~STATX_CHANGE_COOKIE;
+	if (!name && dfd >= 0)
+		error = vfs_statx_fd(dfd, flags & ~AT_NO_AUTOMOUNT, &stat, mask);
+	else {
+		if (!name)
+			name = getname_kernel("");
+		error = vfs_statx(dfd, name, flags, &stat, mask);
+	}
+	if (error)
+		return error;
+	return cp_statx_kernel(&stat, out);
+}
+#endif
+
 #ifdef __ARCH_WANT_OLD_STAT
 
 /*
@@ -493,7 +536,7 @@ SYSCALL_DEFINE2(fstat, unsigned int, fd, struct __old_kernel_stat __user *, stat
 #  define INIT_STRUCT_STAT_PADDING(st) memset(&st, 0, sizeof(st))
 #endif
 
-static int cp_new_stat(struct kstat *stat, struct stat __user *statbuf)
+int cp_new_stat_kernel(const struct kstat *stat, struct stat *statbuf)
 {
 	struct stat tmp;
 
@@ -529,7 +572,18 @@ static int cp_new_stat(struct kstat *stat, struct stat __user *statbuf)
 #endif
 	tmp.st_blocks = stat->blocks;
 	tmp.st_blksize = stat->blksize;
-	return copy_to_user(statbuf,&tmp,sizeof(tmp)) ? -EFAULT : 0;
+	memcpy(statbuf, &tmp, sizeof(tmp));
+	return 0;
+}
+
+static int cp_new_stat(struct kstat *stat, struct stat __user *statbuf)
+{
+	struct stat tmp;
+	int error = cp_new_stat_kernel(stat, &tmp);
+
+	if (error)
+		return error;
+	return copy_to_user(statbuf, &tmp, sizeof(tmp)) ? -EFAULT : 0;
 }
 
 SYSCALL_DEFINE2(newstat, const char __user *, filename,
@@ -637,6 +691,50 @@ retry:
 	return error;
 }
 
+#ifdef CONFIG_KW_NATIVE
+int uk_native_readlink(int dfd, const char *pathname, char *buf, int bufsiz)
+{
+	struct path path = {};
+	int error;
+
+	if (bufsiz <= 0)
+		return -EINVAL;
+	if (!pathname)
+		return -EFAULT;
+	CLASS(filename_kernel, name)(pathname);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	error = kwfile_route(dfd, name, false);
+	if (error)
+		error = error < 0 ? error : kwfile_readlink_kernel(name, buf, bufsiz);
+retry:
+	if (!error)
+		error = filename_lookup(dfd, name, LOOKUP_EMPTY, &path, NULL);
+	if (error == 1) {
+		error = kwfile_readlink_kernel(name, buf, bufsiz);
+		if (kwfile_retry(name, error)) {
+			error = 0;
+			goto retry;
+		}
+		goto out;
+	}
+	if (error)
+		goto out;
+	if (d_is_symlink(path.dentry) || d_backing_inode(path.dentry)->i_op->readlink) {
+		error = security_inode_readlink(path.dentry);
+		if (!error) {
+			touch_atime(&path);
+			error = vfs_readlink_kernel(path.dentry, buf, bufsiz);
+		}
+	} else {
+		error = name->name[0] ? -EINVAL : -ENOENT;
+	}
+out:
+	path_put(&path);
+	return error;
+}
+#endif
+
 SYSCALL_DEFINE4(readlinkat, int, dfd, const char __user *, pathname,
 		char __user *, buf, int, bufsiz)
 {
@@ -741,7 +839,7 @@ SYSCALL_DEFINE4(fstatat64, int, dfd, const char __user *, filename,
 #endif /* __ARCH_WANT_STAT64 || __ARCH_WANT_COMPAT_STAT64 */
 
 static noinline_for_stack int
-cp_statx(const struct kstat *stat, struct statx __user *buffer)
+cp_statx_kernel(const struct kstat *stat, struct statx *buffer)
 {
 	struct statx tmp;
 
@@ -782,6 +880,15 @@ cp_statx(const struct kstat *stat, struct statx __user *buffer)
 	tmp.stx_atomic_write_segments_max = stat->atomic_write_segments_max;
 	tmp.stx_atomic_write_unit_max_opt = stat->atomic_write_unit_max_opt;
 
+	memcpy(buffer, &tmp, sizeof(tmp));
+	return 0;
+}
+
+static int cp_statx(const struct kstat *stat, struct statx __user *buffer)
+{
+	struct statx tmp;
+
+	cp_statx_kernel(stat, &tmp);
 	return copy_to_user(buffer, &tmp, sizeof(tmp)) ? -EFAULT : 0;
 }
 

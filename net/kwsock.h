@@ -22,6 +22,7 @@ bool kwsock_is_host(const struct proto_ops *ops);
 int kwsock_create(struct net *net, struct socket *sock, int family, int protocol);
 int kwsock_getsockopt(struct socket *sock, int level, int optname,
 		      sockptr_t optval, sockptr_t optlen);
+int kwsock_readable_bytes(struct socket *sock, int *value);
 #else
 static inline bool kwsock_selected(struct net *net, int family, int type, int protocol)
 {

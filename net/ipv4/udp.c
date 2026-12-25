@@ -3088,20 +3088,17 @@ int udp_lib_getsockopt(struct sock *sk, int level, int optname,
 	return 0;
 }
 
-static int udp_getsockopt(struct sock *sk, int level, int optname,
-			  char __user *optval, int __user *optlen)
+static int udp_getsockopt_sockptr(struct sock *sk, int level, int optname,
+				  sockptr_t optval, sockptr_t optlen)
 {
+	struct kvec kvec;
 	sockopt_t opt;
 	int err;
 
-	/*
-	 * keep the old __user pointers, until ip_getsockopt() moves
-	 * to sockopt_t
-	 */
 	if (level != SOL_UDP)
-		return ip_getsockopt(sk, level, optname, optval, optlen);
+		return ip_getsockopt_sockptr(sk, level, optname, optval, optlen);
 
-	err = sockopt_init_user(&opt, optval, optlen);
+	err = sockptr_to_sockopt(&opt, optval, optlen, &kvec);
 	if (err)
 		return err;
 
@@ -3109,11 +3106,16 @@ static int udp_getsockopt(struct sock *sk, int level, int optname,
 	if (err)
 		return err;
 
-	/* optval was written by copy_to_iter() in udp_lib_getsockopt() */
-	if (put_user(opt.optlen, optlen))
+	if (copy_to_sockptr(optlen, &opt.optlen, sizeof(opt.optlen)))
 		return -EFAULT;
-
 	return 0;
+}
+
+static int udp_getsockopt(struct sock *sk, int level, int optname,
+			  char __user *optval, int __user *optlen)
+{
+	return udp_getsockopt_sockptr(sk, level, optname, USER_SOCKPTR(optval),
+				      USER_SOCKPTR(optlen));
 }
 
 /**
@@ -3184,6 +3186,7 @@ struct proto udp_prot = {
 	.destroy		= udp_destroy_sock,
 	.setsockopt		= udp_setsockopt,
 	.getsockopt		= udp_getsockopt,
+	.getsockopt_sockptr	= udp_getsockopt_sockptr,
 	.sendmsg		= udp_sendmsg,
 	.recvmsg		= udp_recvmsg,
 	.splice_eof		= udp_splice_eof,

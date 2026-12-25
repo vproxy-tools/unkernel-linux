@@ -14,6 +14,7 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/if.h>
+#include <linux/inetdevice.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/irq-entry-common.h>
@@ -22,17 +23,22 @@
 #include <linux/mman.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
+#include <linux/netdevice.h>
+#include <linux/pipe_fs_i.h>
 #include <linux/proc_fs.h>
 #include <linux/ptrace.h>
 #include <linux/refcount.h>
+#include <linux/sched/xacct.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/security.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/splice.h>
 #include <linux/sockios.h>
 #include <linux/stat.h>
 #include <linux/task_work.h>
+#include <linux/tty.h>
 #include <linux/uio.h>
 #include <linux/uaccess.h>
 #include <linux/utsname.h>
@@ -42,9 +48,11 @@
 #include <asm/native.h>
 #include <asm/termios.h>
 #include <asm/unistd.h>
+#include "../../../fs/kwfile.h"
 #include <uk_native.h>
 #include <uk_native_kernel.h>
 #include <uk_runtime_abi.h>
+#include <net/sock.h>
 #include "native_user.h"
 
 #ifdef __aarch64__
@@ -54,7 +62,6 @@
 #endif
 
 /* A private metadata page follows each thread's payload for its guest iovec. */
-#define NATIVE_MAP_SIZE (UKN_DATA_SIZE + PAGE_SIZE)
 
 /* Anonymous placeholder files for Host runtime libraries. Linux VFS handles
  * dup, close_range, fork inheritance, CLOEXEC on exec, poll readiness and
@@ -135,8 +142,7 @@ struct native_waiter {
 struct native_reexec {
 	struct ukn_request *request;
 	struct mm_struct *old_mm;
-	unsigned long map;
-	size_t length;
+	void *map;
 	u64 blocked, ignored;
 	bool committed, root_emu;
 };
@@ -162,7 +168,7 @@ struct native_task {
 	wait_queue_head_t wait;
 	struct ukn_request request;
 	bool active, pending, in_call, group_exit, cancelled, fork_locked;
-	void __user *buffer, *guard;
+	u8 self_signal;
 };
 
 static DEFINE_XARRAY_FLAGS(native_tasks, XA_FLAGS_ALLOC);
@@ -261,6 +267,16 @@ static struct native_task *native_claim(struct native_task *creator)
 static struct native_task *native_current(void)
 {
 	return current->thread.native;
+}
+
+void uk_native_self_signal(int sig)
+{
+	struct native_task *n = native_current();
+
+	if (test_thread_flag(TIF_KW_NATIVE) && n)
+		n->self_signal = sig;
+	else
+		send_sig(sig, current, 0);
 }
 
 static void native_signal_ready_locked(struct signal_struct *sig)
@@ -568,7 +584,6 @@ static void native_detach(struct native_task *n, struct ukn_response *final)
 	n->creator = NULL;
 	n->pending = false;
 	n->in_call = false;
-	n->buffer = NULL;
 	/* A waiter receives its reply at group exit, not on image change. */
 	kill = n->waiter.id ? 0 : n->task;
 	native_retire_locked(n);
@@ -588,24 +603,12 @@ static void native_release(struct native_task *n)
 	native_detach(n, NULL);
 }
 
-static void native_buffer_unmap(unsigned long start, size_t length)
+static void native_free_exec(struct native_task *n)
 {
-	mmap_write_lock(current->mm);
-	do_munmap(current->mm, start, length, NULL);
-	mmap_write_unlock(current->mm);
-}
-
-static void native_unmap(struct native_task *n)
-{
-	/* A fatal exec error can reach do_exit in the new address space. */
-	if (n->exec && current->mm != n->exec->old_mm)
-		return;
 	if (n->exec && n->exec->map) {
-		native_buffer_unmap(n->exec->map, n->exec->length);
-		n->exec->map = 0;
+		kvfree(n->exec->map);
+		n->exec->map = NULL;
 	}
-	native_buffer_unmap((unsigned long)n->guard, PAGE_SIZE);
-	native_buffer_unmap((unsigned long)n->buffer, NATIVE_MAP_SIZE);
 }
 
 /* Also runs on a fatal guest signal during syscall entry/exit. */
@@ -618,9 +621,7 @@ void uk_native_exit(void)
 	n = native_current();
 	if (WARN_ON_ONCE(!n))
 		return;
-	/* A surviving sibling thread still owns this address space. */
-	if (n->buffer && current->mm && atomic_read(&current->mm->mm_users) > 1)
-		native_unmap(n);
+	native_free_exec(n);
 	native_release(n);
 }
 
@@ -737,6 +738,9 @@ static struct native_decoded native_decode(u32 raw_nr)
 	case __NR_clone3:
 	case __NR_uname:
 	case __NR_prctl:
+	case __NR_getrlimit:
+	case __NR_setrlimit:
+	case __NR_prlimit64:
 	case __NR_getuid:
 	case __NR_geteuid:
 	case __NR_getgid:
@@ -814,6 +818,9 @@ static struct native_decoded native_decode(u32 raw_nr)
 	case 59:  return (struct native_decoded){ __NR_execve, NATIVE_CAT_CORE };
 	case 62:  return (struct native_decoded){ __NR_kill, NATIVE_CAT_CORE };
 	case 63:  return (struct native_decoded){ __NR_uname, NATIVE_CAT_CORE };
+	case 97:  return (struct native_decoded){ __NR_getrlimit, NATIVE_CAT_CORE };
+	case 160: return (struct native_decoded){ __NR_setrlimit, NATIVE_CAT_CORE };
+	case 302: return (struct native_decoded){ __NR_prlimit64, NATIVE_CAT_CORE };
 	case 72:  return (struct native_decoded){ __NR_fcntl, NATIVE_CAT_CORE };
 	case 74:  return (struct native_decoded){ __NR_fsync, NATIVE_CAT_CORE };
 	case 75:  return (struct native_decoded){ __NR_fdatasync, NATIVE_CAT_CORE };
@@ -1251,43 +1258,6 @@ static irqreturn_t native_irq(int irq, void *dev_id)
 	}
 }
 
-/* A private mm must not accumulate the parent's scratch mappings on
- * every fork. Set DONTCOPY at creation, before another thread can fork.
- */
-static unsigned long native_buffer_map(unsigned long size, unsigned long prot)
-{
-	unsigned long flags = MAP_PRIVATE | MAP_ANONYMOUS;
-	unsigned long populate, addr;
-	int ret;
-
-	ret = security_mmap_file(NULL, prot, flags);
-	if (ret)
-		return ret;
-	if (mmap_write_lock_killable(current->mm))
-		return -EINTR;
-	addr = do_mmap(NULL, 0, size, prot, flags, mk_vma_flags(VMA_DONTCOPY_BIT),
-		       0, &populate, NULL);
-	mmap_write_unlock(current->mm);
-	return addr;
-}
-
-static int native_buffers(struct native_task *n)
-{
-	unsigned long addr, guard;
-
-	addr = native_buffer_map(NATIVE_MAP_SIZE, PROT_READ | PROT_WRITE);
-	if (IS_ERR_VALUE(addr))
-		return addr;
-	guard = native_buffer_map(PAGE_SIZE, PROT_NONE);
-	if (IS_ERR_VALUE(guard)) {
-		native_buffer_unmap(addr, NATIVE_MAP_SIZE);
-		return guard;
-	}
-	WRITE_ONCE(n->buffer, (void __user *)addr);
-	n->guard = (void __user *)guard;
-	return 0;
-}
-
 /* Shared cross-mode FD admission check (15.5 & 15.6): reject any non-CLOEXEC
  * FD >= 3 or any non-CLOEXEC runtime placeholder on FDs 0..2.
  */
@@ -1467,10 +1437,6 @@ commit:
 	rc = begin_new_exec(bprm);
 	if (rc)
 		goto fail;
-	if (reexec) {
-		n->buffer = NULL;
-		n->guard = NULL;
-	}
 	setup_new_exec(bprm);
 	rc = setup_arg_pages(bprm, STACK_TOP, EXSTACK_DISABLE_X);
 	if (rc)
@@ -1478,9 +1444,6 @@ commit:
 	current->mm->arg_end = bprm->p + arg_bytes;
 	current->mm->env_start = current->mm->arg_end;
 	current->mm->env_end = bprm->exec;
-	rc = native_buffers(n);
-	if (rc)
-		goto fail;
 	finalize_exec(bprm);
 	start_thread(current_pt_regs(), 0, bprm->p);
 	if (!reexec)
@@ -1494,7 +1457,7 @@ fail:
 }
 
 struct native_proc_counts {
-	unsigned int active, slots, buffers, pending;
+	unsigned int active, slots, pending;
 	unsigned int queued, calls, sleeping, waiters;
 };
 
@@ -1508,7 +1471,6 @@ static void native_collect_stats(struct native_proc_counts *out)
 	xa_for_each(&native_tasks, index, n) {
 		out->active += n->owner && (!n->creator || n->owner != n->creator->owner);
 		out->slots += n->owner || n->task || n->waiter.tgid;
-		out->buffers += !!READ_ONCE(n->buffer);
 		out->pending += n->pending || n->in_call || n->waiter.id;
 		out->queued += n->pending;
 		out->calls += n->in_call;
@@ -1524,8 +1486,8 @@ static int native_stats_show(struct seq_file *seq, void *unused)
 	struct native_proc_counts c;
 
 	native_collect_stats(&c);
-	seq_printf(seq, "tasks %u\nslots %u\nbuffers %u\npending %u\n",
-		   c.active, c.slots, c.buffers, c.pending);
+	seq_printf(seq, "tasks %u\nslots %u\nbuffers 0\npending %u\n",
+		   c.active, c.slots, c.pending);
 	seq_printf(seq, "runtime_objects %d\n", atomic_read(&runtime_objects));
 	return 0;
 }
@@ -1541,7 +1503,7 @@ static int native_transport_show(struct seq_file *seq, void *unused)
 		   task_limit, window_count, atomic_read(&active_windows));
 	seq_printf(seq, "tasks %u\nqueued %u\nin_call %u\nsleeping %u\nwaiters %u\n",
 		   c.active, c.queued, c.calls, c.sleeping, c.waiters);
-	seq_printf(seq, "buffer_bytes %lu\n", c.buffers * NATIVE_MAP_SIZE);
+	seq_printf(seq, "buffer_bytes 0\n");
 	seq_printf(seq, "private_bytes %lld\npeak_private_bytes %lld\n",
 		   atomic64_read(&private_bytes), atomic64_read(&peak_private_bytes));
 	seq_printf(seq, "transfers %lld\ntransfer_bytes %lld\nlongest_transfer_ns %lld\nfaults %lld\n",
@@ -1726,6 +1688,8 @@ static void native_send(struct native_task *n, const struct ukn_request *req,
 	long ret;
 
 	native_check_exit(n);
+	resp->self_signal = n->self_signal;
+	n->self_signal = 0;
 	ret = native_reply(n, req, resp, push_meta);
 	if (ret == -ENOENT) {
 		/* Host death can invalidate a response before EXIT arrives. */
@@ -1829,9 +1793,6 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
 	if (IS_ERR(child))
 		return PTR_ERR(child);
 	if (kind == UKN_CLONE_THREAD) {
-		ret = native_buffers(child);
-		if (ret)
-			goto release;
 		refcount_inc(&n->runtime->refs);
 		child->runtime = n->runtime;
 	} else {
@@ -1885,8 +1846,6 @@ unwind:
 		n->fork_locked = false;
 		mutex_unlock(&n->runtime->lock);
 	}
-	if (child->buffer)
-		native_unmap(child);
 release:
 	native_release(child);
 	return ret;
@@ -1952,8 +1911,10 @@ static long native_syscall6(struct native_task *n, int nr, unsigned long a0,
 	regs->user.x[4] = a4;
 	regs->user.x[5] = a5;
 	do_syscall(regs);
+	ret = regs->user.x[0];
 	regs->cause = PT_CAUSE_NONE;
 	irqentry_enter_from_user_mode(regs);
+	local_irq_disable();
 	wasm_poll_irqs(regs);
 	local_irq_enable();
 
@@ -1961,7 +1922,6 @@ static long native_syscall6(struct native_task *n, int nr, unsigned long a0,
 	 * kwfile getcwd or pipe transfer may leave a raw restart code
 	 * if the notify flag was already consumed by other exit work.
 	 */
-	ret = regs->user.x[0];
 	/* A successful exec installed an entry PC, not a restarted SVC. */
 	if (n->exec && n->exec->old_mm != current->mm)
 		return ret;
@@ -1995,7 +1955,7 @@ static bool native_datagram(unsigned int fd)
 #endif
 }
 
-static long native_io(struct native_task *n, struct ukn_request *req,
+static long native_io_call(struct native_task *n, struct ukn_request *req,
 		      struct ukn_response *resp, struct ukn_slot *slot, int nr, unsigned int fd)
 {
 	bool vector = native_read_vector(nr) || native_write_vector(nr);
@@ -2006,10 +1966,21 @@ static long native_io(struct native_task *n, struct ukn_request *req,
 	u64 count = vector ? req->result : READ_ONCE(slot->args[2]);
 	s64 pos = (positioned || vpos) ? READ_ONCE(slot->args[3]) : 0;
 	rwf_t rwf = v2 ? (__force rwf_t)READ_ONCE(slot->args[5]) : 0;
-	void __user *buf = n->buffer;
+	void *buf = slot->data;
+	struct kvec *vectors __free(kfree) = NULL;
+	u32 inline_lengths[16];
+	u32 *lengths_alloc __free(kfree) = NULL;
+	u32 *lengths = NULL;
+	u32 segments = 1;
 	unsigned int len, available;
+	u32 getdents_copied = 0;
+	bool fault = false;
 	long result;
 
+	if (unlikely(READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->cancelled))) {
+		native_check_exit(n);
+		return -EINTR;
+	}
 	/*
 	 * read/write: validate the original address range before clamping.
 	 * readv/writev: the host has snapshotted the vector and checked its
@@ -2018,8 +1989,28 @@ static long native_io(struct native_task *n, struct ukn_request *req,
 	 */
 	if (pos < 0 && !(v2 && pos == -1))
 		return -EINVAL;
+	if (vector) {
+		size_t bytes;
+
+		segments = READ_ONCE(slot->args[2]);
+		if (segments > UIO_MAXIOV)
+			return -EINVAL;
+		bytes = segments * sizeof(*lengths);
+		if (req->input_len != bytes)
+			return -EPROTO;
+		if (segments <= ARRAY_SIZE(inline_lengths)) {
+			lengths = inline_lengths;
+		} else {
+			lengths_alloc = kmalloc_array(segments, sizeof(*lengths), GFP_KERNEL);
+			if (!lengths_alloc)
+				return -ENOMEM;
+			lengths = lengths_alloc;
+		}
+		if (bytes)
+			memcpy(lengths, slot->data, bytes);
+	}
 	/* A bounded, coalesced prefix cannot preserve atomic write units. */
-	if (rwf & RWF_ATOMIC)
+	if (count && (rwf & RWF_ATOMIC))
 		return -EOPNOTSUPP;
 	if (nr == __NR_getdents64)
 		count = (u32)count;
@@ -2030,8 +2021,6 @@ static long native_io(struct native_task *n, struct ukn_request *req,
 	if (req->prepared) {
 		if (req->prepared != count)
 			return -EPROTO;
-		if (write && copy_to_user(buf, slot->data, len))
-			return -EFAULT;
 	} else if (len) {
 		struct ukn_response copy = {
 			.id = req->id, .arg = 1, .len = len,
@@ -2049,60 +2038,132 @@ static long native_io(struct native_task *n, struct ukn_request *req,
 		 * pipe data for a read into an inaccessible destination.
 		 */
 		if (req->result <= 0) {
-			buf = n->guard;
+			fault = true;
+			available = 0;
 		} else {
 			available = req->result;
-			/* A short TCP write can succeed, but a UDP datagram
-			 * must never be silently shortened by a user fault.
-			 */
-			if (available < len && native_datagram(fd)) {
-				if (write)
-					return -EFAULT;
-			} else {
-				len = available;
-			}
-			if (write && copy_to_user(buf, slot->data, len))
-				return -EFAULT;
 		}
 	}
 
-	/* A write now has its entire input in the guest user mapping.
-	 * Only a scalar result can follow, even if the pipe stays full.
-	 */
-	if (write) {
-		native_free_frame(n->frame, sizeof(*n->frame));
-		n->frame = NULL;
-	}
-
-	if (vector) {
-		/* A single guest segment covers the accessible prefix. The host
-		 * gathers/scatters the saved segments in their original order.
-		 */
-		struct iovec iov = { .iov_base = buf, .iov_len = len };
-		void __user *vec = n->buffer + UKN_DATA_SIZE;
-
-		if (copy_to_user(vec, &iov, sizeof(iov)))
-			return -EFAULT;
-		/* Both LP64 ABIs pass the entire offset in pos_l. pos_h is
-		 * ignored. Let the v2 syscalls interpret -1 as use of f_pos.
-		 */
-		result = native_syscall6(n, nr, fd, (unsigned long)vec, 1, pos, 0,
-					 (__force u32)rwf);
+	if (nr == __NR_getdents64) {
+		if (available < min_t(u64, count, UKN_DATA_SIZE)) {
+			len = min_t(u64, count, UKN_DATA_SIZE);
+			result = uk_native_fault_getdents64(fd, buf, len, available,
+							    &getdents_copied);
+		} else {
+			memset(buf, 0, len);
+			result = uk_native_getdents64(fd, buf, len);
+		}
 	} else {
-		/* linux_dirent64 matches both ABIs. Zero padding that filldir64
-		 * leaves untouched so a prior call cannot leak bytes into it.
-		 */
-		if (nr == __NR_getdents64 && buf == n->buffer && clear_user(buf, len))
-			return -EFAULT;
-		result = native_syscall(n, nr, fd, (unsigned long)buf, len, pos);
+		CLASS(fd_pos, f)(fd);
+		struct kvec vec = { .iov_base = buf, .iov_len = len };
+		struct kvec *use = &vec;
+		u32 use_count = 1;
+		struct iov_iter iter;
+		bool remote, update;
+		loff_t saved;
+		loff_t offset = pos;
+		loff_t *ppos;
+
+		if (fd_empty(f))
+			return -EBADF;
+		if ((positioned || (vpos && pos != -1)) &&
+		    !(fd_file(f)->f_mode & (write ? FMODE_PWRITE : FMODE_PREAD)))
+			return -ESPIPE;
+		{
+			remote = kwfile_is_host(fd_file(f));
+			update = !positioned && !(vpos && pos != -1);
+			saved = fd_file(f)->f_pos;
+			offset = update ? saved : pos;
+			ppos = remote ? &fd_file(f)->f_pos : &offset;
+			if (positioned || (vpos && pos != -1))
+				ppos = &offset;
+		}
+		if ((write && fd_file(f)->f_op->write && !fd_file(f)->f_op->write_iter) ||
+		    (!write && fd_file(f)->f_op->read && !fd_file(f)->f_op->read_iter)) {
+			len = min_t(u64, count, UKN_DATA_SIZE);
+			result = uk_native_legacy_io(fd_file(f), write, buf, len, available,
+						     lengths, segments, ppos, rwf);
+			goto io_done;
+		}
+		if (available < min_t(u64, count, UKN_DATA_SIZE)) {
+			len = min_t(u64, count, UKN_DATA_SIZE);
+			result = uk_native_fault_vfs_io(fd_file(f), write, buf, len, available,
+							lengths, segments, ppos, rwf, !vector);
+			goto io_done;
+		}
+		if (vector) {
+			u64 done = 0;
+			u32 i;
+
+			use_count = 0;
+			if (len) {
+				vectors = kmalloc_array(segments, sizeof(*vectors), GFP_KERNEL);
+				if (!vectors)
+					return -ENOMEM;
+			}
+			for (i = 0; i < segments && done < len; i++) {
+				u32 piece = min_t(u64, lengths[i], len - done);
+
+				vectors[use_count++] = (struct kvec) {
+					.iov_base = buf + done, .iov_len = piece,
+				};
+				done += piece;
+			}
+			if (done != len)
+				return -EPROTO;
+			use = vectors;
+		}
+		iov_iter_kvec(&iter, write ? ITER_SOURCE : ITER_DEST, use, use_count, len);
+		if (write)
+			result = uk_native_vfs_iter_write(fd_file(f), &iter, ppos, rwf,
+							  !vector);
+		else
+			result = uk_native_vfs_iter_read(fd_file(f), &iter, ppos, rwf,
+							 !vector);
+io_done:
+		if (update) {
+			if (remote) {
+				if (result < 0)
+					fd_file(f)->f_pos = saved;
+			} else if (result >= 0) {
+				fd_file(f)->f_pos = offset;
+			}
+		}
 	}
+	if (!write && nr != __NR_getdents64 && fault && result > 0)
+		return -EFAULT;
 	if (!write && result > 0) {
+		size_t copied = nr == __NR_getdents64 && getdents_copied ?
+				getdents_copied : result;
+
 		/* Short reads and interrupted reads write back only completed bytes. */
-		if (result > available || copy_from_user(slot->data, buf, result))
+		if ((nr != __NR_getdents64 && result > available) || copied > available)
 			return -EFAULT;
 		resp->arg = 1;
-		resp->len = result;
+		resp->len = copied;
 	}
+	return result;
+}
+
+static long native_io(struct native_task *n, struct ukn_request *req,
+		      struct ukn_response *resp, struct ukn_slot *slot, int nr, unsigned int fd)
+{
+	bool write = nr == __NR_write || native_write_vector(nr) || nr == __NR_pwrite64;
+	long result = native_io_call(n, req, resp, slot, nr, fd);
+
+	if (nr == __NR_getdents64)
+		return result;
+	if (result > 0) {
+		if (write)
+			add_wchar(current, result);
+		else
+			add_rchar(current, result);
+	}
+	if (write)
+		inc_syscw(current);
+	else
+		inc_syscr(current);
 	return result;
 }
 
@@ -2118,31 +2179,35 @@ struct native_x86_stat {
 	s64 unused[3];
 };
 
-static long native_stat_output(struct native_task *n, struct ukn_response *resp,
-			       struct ukn_slot *slot, unsigned int arg)
+static long native_stat_output(struct ukn_response *resp, struct ukn_slot *slot,
+			       const struct kstat *st, unsigned int arg)
 {
-	struct stat st;
+	struct stat stat;
+	int error = cp_new_stat_kernel(st, &stat);
 
-	BUILD_BUG_ON(sizeof(st) != 128);
+	if (error)
+		return error;
+
+	BUILD_BUG_ON(sizeof(stat) != 128);
 	BUILD_BUG_ON(sizeof(struct native_x86_stat) != 144);
-	if (copy_from_user(&st, n->buffer, sizeof(st)))
-		return -EFAULT;
 	if (NATIVE_APP_ARCH == UKN_X86_64) {
 		struct native_x86_stat out = {
-			.dev = st.st_dev, .ino = st.st_ino, .nlink = st.st_nlink,
-			.mode = st.st_mode, .uid = st.st_uid, .gid = st.st_gid,
-			.rdev = st.st_rdev, .size = st.st_size, .blksize = st.st_blksize,
-			.blocks = st.st_blocks,
-			.atime = st.st_atime, .atime_nsec = st.st_atime_nsec,
-			.mtime = st.st_mtime, .mtime_nsec = st.st_mtime_nsec,
-			.ctime = st.st_ctime, .ctime_nsec = st.st_ctime_nsec,
+			.dev = new_encode_dev(st->dev), .ino = st->ino, .nlink = st->nlink,
+			.mode = st->mode,
+			.uid = from_kuid_munged(current_user_ns(), st->uid),
+			.gid = from_kgid_munged(current_user_ns(), st->gid),
+			.rdev = new_encode_dev(st->rdev), .size = st->size, .blksize = st->blksize,
+			.blocks = st->blocks,
+			.atime = st->atime.tv_sec, .atime_nsec = st->atime.tv_nsec,
+			.mtime = st->mtime.tv_sec, .mtime_nsec = st->mtime.tv_nsec,
+			.ctime = st->ctime.tv_sec, .ctime_nsec = st->ctime.tv_nsec,
 		};
 
 		memcpy(slot->data, &out, sizeof(out));
 		resp->len = sizeof(out);
 	} else {
-		memcpy(slot->data, &st, sizeof(st));
-		resp->len = sizeof(st);
+		memcpy(slot->data, &stat, sizeof(stat));
+		resp->len = sizeof(stat);
 	}
 	resp->arg = arg;
 	return 0;
@@ -2151,11 +2216,12 @@ static long native_stat_output(struct native_task *n, struct ukn_response *resp,
 static long native_fstat(struct native_task *n, struct ukn_response *resp,
 			 struct ukn_slot *slot, unsigned int fd)
 {
-	long ret = native_syscall(n, __NR_fstat, fd, (unsigned long)n->buffer, 0, 0);
+	struct kstat st;
+	long ret = vfs_fstat(fd, &st);
 
 	if (ret)
 		return ret;
-	return native_stat_output(n, resp, slot, 1);
+	return native_stat_output(resp, slot, &st, 1);
 }
 
 /* These queries use identical Linux UAPI layouts on both ABIs. Only
@@ -2165,6 +2231,69 @@ static long native_relay_ioctl(struct native_task *n, struct ukn_request *req,
 			       struct ukn_response *resp, struct ukn_slot *slot,
 			       unsigned int fd, u32 cmd);
 static bool relay_is_ukn_ioctl(u32 cmd);
+
+static long native_ioctl_file(unsigned int fd, unsigned int cmd, void *arg)
+{
+	CLASS(fd, f)(fd);
+	struct file *file;
+	long ret;
+
+	if (fd_empty(f))
+		return -EBADF;
+	file = fd_file(f);
+#ifdef CONFIG_NET
+	switch (cmd) {
+	case SIOCGIFINDEX:
+	case SIOCGIFNAME:
+	case SIOCGIFFLAGS:
+	case SIOCSIFFLAGS: {
+		struct socket *sock = sock_from_file(file);
+
+		if (!sock)
+			return -ENOTTY;
+		return dev_ioctl(sock_net(sock->sk), cmd, arg, NULL, NULL);
+	}
+	case SIOCGIFADDR:
+	case SIOCGIFNETMASK: {
+		struct socket *sock = sock_from_file(file);
+
+		if (!sock || sock->sk->sk_family != AF_INET)
+			return -ENOTTY;
+		return devinet_ioctl(sock_net(sock->sk), cmd, arg);
+	}
+	}
+#endif
+	ret = uk_native_tty_file_ioctl(file, cmd, arg);
+	if (ret != -ENOIOCTLCMD && ret != -ENOTTY)
+		return ret;
+	if (cmd == FIONREAD && get_pipe_info(file, false)) {
+		*(int *)arg = pipe_fionread(file);
+		return 0;
+	}
+	else if (cmd == FIONREAD && kwfile_is_host(file)) {
+		int left, ret = kwfile_fionread(file, &left);
+
+		if (ret)
+			return ret;
+		*(int *)arg = left;
+		return 0;
+	}
+	else if (cmd == FIONREAD && S_ISREG(file_inode(file)->i_mode)) {
+		*(int *)arg = i_size_read(file_inode(file)) - file->f_pos;
+		return 0;
+	}
+#ifdef CONFIG_NET
+	if (cmd == FIONREAD) {
+		struct socket *sock = sock_from_file(file);
+
+		if (sock) {
+			ret = uk_native_sock_ioctl(sock, cmd, arg);
+			return ret == -ENOIOCTLCMD ? -ENOTTY : ret;
+		}
+	}
+#endif
+	return -ENOTTY;
+}
 
 static long native_ioctl(struct native_task *n, struct ukn_request *req,
 			 struct ukn_response *resp, struct ukn_slot *slot, unsigned int fd)
@@ -2188,24 +2317,28 @@ static long native_ioctl(struct native_task *n, struct ukn_request *req,
 	case TIOCGWINSZ:
 		len = sizeof(struct winsize);
 		break;
+	case TIOCGPTN:
+		len = sizeof(int);
+		break;
 	case TCSETS2:
 	case TCSETSW2:
 	case TCSETSF2:
 		len = sizeof(struct termios2);
 		if (req->input_len != len)
 			return -EPROTO;
-		if (copy_to_user(n->buffer, slot->data, len))
-			return -EFAULT;
-		return native_syscall(n, __NR_ioctl, fd, cmd, (unsigned long)n->buffer, 0);
+		return native_ioctl_file(fd, cmd, slot->data);
+	case TIOCSPTLCK:
+		len = sizeof(int);
+		if (req->input_len != len)
+			return -EPROTO;
+		return native_ioctl_file(fd, cmd, slot->data);
 	case TCSETS:
 	case TCSETSW:
 	case TCSETSF:
 		len = sizeof(struct termios);
 		if (req->input_len != len)
 			return -EPROTO;
-		if (copy_to_user(n->buffer, slot->data, len))
-			return -EFAULT;
-		return native_syscall(n, __NR_ioctl, fd, cmd, (unsigned long)n->buffer, 0);
+		return native_ioctl_file(fd, cmd, slot->data);
 	case FIONREAD:
 		len = sizeof(int);
 		break;
@@ -2224,19 +2357,15 @@ static long native_ioctl(struct native_task *n, struct ukn_request *req,
 		len = sizeof(struct ifreq);
 		if (req->input_len != len)
 			return -EPROTO;
-		if (copy_to_user(n->buffer, slot->data, len))
-			return -EFAULT;
 		break;
 	}
 #endif
 	default:
 		return -ENOTTY;
 	}
-	ret = native_syscall(n, __NR_ioctl, fd, cmd, (unsigned long)n->buffer, 0);
+	ret = native_ioctl_file(fd, cmd, slot->data);
 	if (ret || cmd == SIOCSIFFLAGS)
 		return ret;
-	if (copy_from_user(slot->data, n->buffer, len))
-		return -EFAULT;
 	resp->arg = 2;
 	resp->len = len;
 	return 0;
@@ -2534,29 +2663,28 @@ static long native_close_range(struct native_task *n, struct ukn_request *req,
 }
 
 /* Both native ABIs map sendfile to the guest's sys_sendfile64. With
- * a supplied offset Linux attempts put_user even on EOF and errors.
- * Do not prevalidate the guest fds ahead of this writeback.
+ * a supplied offset Linux updates it even on EOF and errors. Do not
+ * prevalidate the guest fds ahead of this writeback.
  */
 static long native_sendfile(struct native_task *n, const struct ukn_request *req,
 			    struct ukn_slot *slot, struct ukn_response *resp, unsigned int out)
 {
-	loff_t __user *pos = READ_ONCE(slot->args[2]) ? n->buffer : NULL;
+	bool positioned = READ_ONCE(slot->args[2]);
+	loff_t pos = 0;
 	unsigned int in = READ_ONCE(slot->args[1]);
 	long ret;
 
-	if (pos) {
-		if (req->input_len != sizeof(*pos))
+	if (positioned) {
+		if (req->input_len != sizeof(pos))
 			return -EPROTO;
-		if (copy_to_user(pos, slot->data, sizeof(*pos)))
-			return -EFAULT;
+		memcpy(&pos, slot->data, sizeof(pos));
 	}
-	ret = native_syscall6(n, __NR_sendfile, out, in, (unsigned long)pos,
-			      READ_ONCE(slot->args[3]), 0, 0);
-	if (pos) {
-		if (copy_from_user(slot->data, pos, sizeof(*pos)))
-			return -EFAULT;
+	ret = uk_native_sendfile(out, in, positioned ? &pos : NULL,
+				 READ_ONCE(slot->args[3]));
+	if (positioned) {
+		memcpy(slot->data, &pos, sizeof(pos));
 		resp->arg = 2;
-		resp->len = sizeof(*pos);
+		resp->len = sizeof(pos);
 	}
 	return ret;
 }
@@ -2567,35 +2695,64 @@ static long native_sendfile(struct native_task *n, const struct ukn_request *req
  */
 static long native_file_io(struct native_task *n, const struct ukn_request *req,
 			   struct ukn_slot *slot, struct ukn_response *resp,
-			   unsigned int in, int nr, u64 faults)
+			   unsigned int in, int nr)
 {
 	unsigned int out = READ_ONCE(slot->args[2]);
-	loff_t __user *offsets = n->buffer;
-	unsigned long src = READ_ONCE(slot->args[1]) ? (unsigned long)&offsets[0] : 0;
-	unsigned long dst = READ_ONCE(slot->args[3]) ? (unsigned long)&offsets[1] : 0;
-	size_t bytes = 2 * sizeof(*offsets);
+	loff_t offsets[2] = {};
+	bool src = READ_ONCE(slot->args[1]);
+	bool dst = READ_ONCE(slot->args[3]);
+	size_t bytes = sizeof(offsets);
 	size_t count = READ_ONCE(slot->args[4]);
 	long ret;
 
 	if (nr == __NR_splice && !count)
 		return 0;
+	if (nr == __NR_copy_file_range && READ_ONCE(slot->args[5]))
+		return -EINVAL;
 	if (src || dst) {
 		if (req->input_len != bytes)
 			return -EPROTO;
-		if (copy_to_user(offsets, slot->data, bytes))
-			return -EFAULT;
+		memcpy(offsets, slot->data, bytes);
 	}
-	/* Reproduce a failed offset read inside __do_splice, after Linux
-	 * has checked the flags, file descriptors and offsets on pipes.
-	 */
-	if (faults & 1)
-		src = (unsigned long)n->guard;
-	if (faults & 2)
-		dst = (unsigned long)n->guard;
-	ret = native_syscall6(n, nr, in, src, out, dst, count, (u32)READ_ONCE(slot->args[5]));
+	{
+		CLASS(fd, f_in)(in);
+		CLASS(fd, f_out)(out);
+
+		if (fd_empty(f_in) || fd_empty(f_out))
+			return -EBADF;
+		if (nr == __NR_splice) {
+			ret = uk_native_splice_prepare(fd_file(f_in), fd_file(f_out), src, dst);
+			if (ret)
+				return ret;
+		}
+		if (req->result) {
+			ret = -EFAULT;
+		} else if (nr == __NR_splice) {
+			ret = do_splice(fd_file(f_in), src ? &offsets[0] : NULL,
+					fd_file(f_out), dst ? &offsets[1] : NULL, count,
+					(u32)READ_ONCE(slot->args[5]));
+		} else {
+			loff_t pos_in = src ? offsets[0] : fd_file(f_in)->f_pos;
+			loff_t pos_out = dst ? offsets[1] : fd_file(f_out)->f_pos;
+
+			ret = vfs_copy_file_range(fd_file(f_in), pos_in, fd_file(f_out),
+						  pos_out, count, (u32)READ_ONCE(slot->args[5]));
+			if (ret > 0) {
+				pos_in += ret;
+				pos_out += ret;
+				if (src)
+					offsets[0] = pos_in;
+				else
+					fd_file(f_in)->f_pos = pos_in;
+				if (dst)
+					offsets[1] = pos_out;
+				else
+					fd_file(f_out)->f_pos = pos_out;
+			}
+		}
+	}
 	if ((ret > 0 || (!ret && nr == __NR_splice)) && (src || dst)) {
-		if (copy_from_user(slot->data, offsets, bytes))
-			return -EFAULT;
+		memcpy(slot->data, offsets, bytes);
 		resp->arg = 1;
 		resp->len = bytes;
 	}
@@ -2670,15 +2827,33 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 				       (u32)READ_ONCE(slot->args[1]),
 				       (u32)READ_ONCE(slot->args[2]), 0, 0, 0);
 
-	if (nr == __NR_uname) {
-		long ret;
+	if (nr == __NR_getrlimit || nr == __NR_setrlimit || nr == __NR_prlimit64) {
+		bool input = nr == __NR_setrlimit ||
+			     (nr == __NR_prlimit64 && READ_ONCE(slot->args[2]));
+		bool output = nr == __NR_getrlimit ||
+			      (nr == __NR_prlimit64 && READ_ONCE(slot->args[3]));
+		unsigned long resource = READ_ONCE(slot->args[nr == __NR_prlimit64]);
+		struct rlimit new_rlim, old_rlim;
+		int ret;
 
+		if (nr == __NR_prlimit64 && READ_ONCE(slot->args[0]))
+			return -EOPNOTSUPP;
+		if (req->input_len != (input ? sizeof(struct rlimit) : 0))
+			return -EPROTO;
+		if (input)
+			memcpy(&new_rlim, slot->data, sizeof(new_rlim));
+		ret = uk_native_prlimit(resource, input ? &new_rlim : NULL,
+					output ? &old_rlim : NULL);
+		if (!ret && output) {
+			memcpy(slot->data, &old_rlim, sizeof(old_rlim));
+			resp->arg = 0;
+			resp->len = sizeof(old_rlim);
+		}
+		return ret;
+	}
+	if (nr == __NR_uname) {
 		BUILD_BUG_ON(sizeof(struct new_utsname) != 390);
-		ret = native_syscall6(n, __NR_uname, (unsigned long)n->buffer, 0, 0, 0, 0, 0);
-		if (ret)
-			return ret;
-		if (copy_from_user(slot->data, n->buffer, sizeof(struct new_utsname)))
-			return -EFAULT;
+		uk_native_uname((struct new_utsname *)slot->data);
 		resp->arg = 0;
 		resp->len = sizeof(struct new_utsname);
 		return 0;
@@ -2698,12 +2873,12 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 	if (nr == __NR_sendfile)
 		return native_sendfile(n, req, slot, resp, fd);
 	if (nr == __NR_splice)
-		return native_file_io(n, req, slot, resp, fd, nr, req->result);
+		return native_file_io(n, req, slot, resp, fd, nr);
 	if (!native_fd_valid(fd, nr))
 		return -EBADF;
 	switch (nr) {
 	case __NR_copy_file_range:
-		return native_file_io(n, req, slot, resp, fd, nr, 0);
+		return native_file_io(n, req, slot, resp, fd, nr);
 	case __NR_lseek:
 		return native_syscall(n, nr, fd, READ_ONCE(slot->args[1]),
 				      (u32)READ_ONCE(slot->args[2]), 0);
@@ -2747,8 +2922,6 @@ void uk_native_user_loop(struct pt_regs *regs)
 	if (WARN_ON_ONCE(!n))
 		do_exit(125 << 8);
 	native_check_exit(n);
-	if (!n->buffer && native_buffers(n))
-		do_exit(125 << 8);
 
 	for (;;) {
 		struct ukn_response resp = { .action = UKN_RETURN };
@@ -2771,6 +2944,9 @@ void uk_native_user_loop(struct pt_regs *regs)
 		if (req.type != UKN_SYSCALL)
 			do_exit(125 << 8);
 		resp.result = native_call(n, &req, &resp, &push_meta);
+		if (resp.result == -ERESTARTSYS || resp.result == -ERESTARTNOINTR ||
+		    resp.result == -ERESTARTNOHAND || resp.result == -ERESTART_RESTARTBLOCK)
+			resp.result = -EINTR;
 		if (!test_thread_flag(TIF_KW_NATIVE)) {
 			/* The old binding is gone. Return to the existing emulation
 			 * loop with the registers installed by the ELF loader.

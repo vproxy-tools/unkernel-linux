@@ -441,7 +441,7 @@ __weak int kernel_termios_to_user_termios(struct termios __user *u,
  *
  * Returns: 0 on success, an error otherwise
  */
-static int set_termios(struct tty_struct *tty, void __user *arg, int opt)
+static int set_termios_common(struct tty_struct *tty, void *arg, int opt, bool kernel_arg)
 {
 	struct ktermios tmp_termios;
 	struct tty_ldisc *ld;
@@ -454,7 +454,16 @@ static int set_termios(struct tty_struct *tty, void __user *arg, int opt)
 	tmp_termios = tty->termios;
 	up_read(&tty->termios_rwsem);
 
-	if (opt & TERMIOS_TERMIO) {
+	if (kernel_arg) {
+		size_t len;
+
+#ifdef TCGETS2
+		len = opt & TERMIOS_OLD ? sizeof(struct termios) : sizeof(struct termios2);
+#else
+		len = sizeof(struct termios);
+#endif
+		memcpy(&tmp_termios, arg, len);
+	} else if (opt & TERMIOS_TERMIO) {
 		if (user_termio_to_kernel_termios(&tmp_termios,
 						(struct termio __user *)arg))
 			return -EFAULT;
@@ -521,6 +530,11 @@ retry_write_wait:
 	   want to return an error as no user requested change has
 	   succeeded */
 	return 0;
+}
+
+static int set_termios(struct tty_struct *tty, void __user *arg, int opt)
+{
+	return set_termios_common(tty, arg, opt, false);
 }
 
 static void copy_termios(struct tty_struct *tty, struct ktermios *kterm)
@@ -890,6 +904,66 @@ int tty_mode_ioctl(struct tty_struct *tty, unsigned int cmd, unsigned long arg)
 }
 EXPORT_SYMBOL_GPL(tty_mode_ioctl);
 
+#ifdef CONFIG_KW_NATIVE
+int uk_native_tty_ioctl(struct tty_struct *tty, unsigned int cmd, void *arg)
+{
+	struct tty_struct *real_tty = tty;
+	struct ktermios kterm;
+
+	if (tty->driver->type == TTY_DRIVER_TYPE_PTY &&
+	    tty->driver->subtype == PTY_TYPE_MASTER)
+		real_tty = tty->link;
+	{
+		int ret = uk_native_pty_ioctl(tty, cmd, arg);
+
+		if (ret != -ENOIOCTLCMD)
+			return ret;
+	}
+	switch (cmd) {
+	case TCGETS2:
+		copy_termios(real_tty, &kterm);
+		memcpy(arg, &kterm, sizeof(struct termios2));
+		return 0;
+	case TCGETS:
+		copy_termios(real_tty, &kterm);
+		memcpy(arg, &kterm, sizeof(struct termios));
+		return 0;
+	case TCSETSF2:
+		return set_termios_common(real_tty, arg, TERMIOS_FLUSH | TERMIOS_WAIT, true);
+	case TCSETSW2:
+		return set_termios_common(real_tty, arg, TERMIOS_WAIT, true);
+	case TCSETS2:
+		return set_termios_common(real_tty, arg, 0, true);
+	case TCSETSF:
+		return set_termios_common(real_tty, arg,
+					  TERMIOS_FLUSH | TERMIOS_WAIT | TERMIOS_OLD, true);
+	case TCSETSW:
+		return set_termios_common(real_tty, arg, TERMIOS_WAIT | TERMIOS_OLD, true);
+	case TCSETS:
+		return set_termios_common(real_tty, arg, TERMIOS_OLD, true);
+	case TIOCGWINSZ: {
+		guard(mutex)(&real_tty->winsize_mutex);
+		memcpy(arg, &real_tty->winsize, sizeof(struct winsize));
+		return 0;
+	}
+	case FIONREAD: {
+		struct tty_ldisc *ld = tty_ldisc_ref_wait(tty);
+		int ret = 0;
+
+		if (!ld)
+			return -EIO;
+		if (ld->ops->num != N_TTY)
+			ret = -ENOTTY;
+		else
+			*(int *)arg = n_tty_input_available(tty);
+		tty_ldisc_deref(ld);
+		return ret;
+	}
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+#endif
 
 /* Caller guarantees ldisc reference is held */
 static int __tty_perform_flush(struct tty_struct *tty, unsigned long arg)

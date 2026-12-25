@@ -26,6 +26,7 @@
 #include <linux/personality.h> /* for STICKY_TIMEOUTS */
 #include <linux/file.h>
 #include <linux/fdtable.h>
+#include <asm/native.h>
 #include <linux/fs.h>
 #include <linux/rcupdate.h>
 #include <linux/hrtimer.h>
@@ -697,6 +698,66 @@ out_nofds:
 	return ret;
 }
 
+#ifdef CONFIG_KW_NATIVE
+int uk_native_select(int n, unsigned long *sets, const bool *present,
+		     struct timespec64 *end_time)
+{
+	fd_set_bits fds;
+	void *bits;
+	int ret, max_fds;
+	size_t size, input_size, alloc_size;
+	struct fdtable *fdt;
+	long stack_fds[SELECT_STACK_ALLOC / sizeof(long)];
+	unsigned int k;
+
+	if (n < 0)
+		return -EINVAL;
+	rcu_read_lock();
+	fdt = files_fdtable(current->files);
+	max_fds = fdt->max_fds;
+	rcu_read_unlock();
+	input_size = FDS_BYTES(n);
+	if (n > max_fds)
+		n = max_fds;
+	size = FDS_BYTES(n);
+	bits = stack_fds;
+	if (size > sizeof(stack_fds) / 6) {
+		if (size > SIZE_MAX / 6)
+			return -ENOMEM;
+		alloc_size = 6 * size;
+		bits = kvmalloc(alloc_size, GFP_KERNEL);
+		if (!bits)
+			return -ENOMEM;
+	}
+	fds.in = bits;
+	fds.out = bits + size;
+	fds.ex = bits + 2 * size;
+	fds.res_in = bits + 3 * size;
+	fds.res_out = bits + 4 * size;
+	fds.res_ex = bits + 5 * size;
+	memset(bits, 0, 6 * size);
+	for (k = 0; k < 3; k++)
+		if (present[k])
+			memcpy(bits + k * size, sets + k * (input_size / sizeof(long)), size);
+	ret = do_select(n, &fds, end_time);
+	if (ret >= 0) {
+		if (!ret) {
+			ret = -ERESTARTNOHAND;
+			if (signal_pending(current))
+				goto out;
+			ret = 0;
+		}
+		for (k = 0; k < 3; k++)
+			if (present[k])
+				memcpy(sets + k * (input_size / sizeof(long)), bits + (k + 3) * size, size);
+	}
+out:
+	if (bits != stack_fds)
+		kvfree(bits);
+	return ret;
+}
+#endif
+
 static int kern_select(int n, fd_set __user *inp, fd_set __user *outp,
 		       fd_set __user *exp, struct __kernel_old_timeval __user *tvp)
 {
@@ -1038,6 +1099,60 @@ out_fds:
 
 	return err;
 }
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_poll(struct pollfd *ufds, unsigned int nfds, struct timespec64 *end_time)
+{
+	struct poll_wqueues table;
+	int err = 0, fdcount;
+	long stack_pps[POLL_STACK_ALLOC / sizeof(long)];
+	struct poll_list *const head = (struct poll_list *)stack_pps;
+	struct poll_list *walk = head;
+	unsigned int todo = nfds;
+	unsigned int len;
+
+	if (nfds > rlimit(RLIMIT_NOFILE))
+		return -EINVAL;
+	len = min_t(unsigned int, nfds, N_STACK_PPS);
+	for (;;) {
+		walk->next = NULL;
+		walk->len = len;
+		if (!len)
+			break;
+		memcpy(walk->entries, ufds + nfds - todo, sizeof(struct pollfd) * walk->len);
+		if (walk->len >= todo)
+			break;
+		todo -= walk->len;
+		len = min(todo, POLLFD_PER_PAGE);
+		walk = walk->next = kmalloc_flex(*walk, entries, len);
+		if (!walk) {
+			err = -ENOMEM;
+			goto out_fds;
+		}
+	}
+	poll_initwait(&table);
+	fdcount = do_poll(head, &table, end_time);
+	poll_freewait(&table);
+	for (walk = head; walk; walk = walk->next) {
+		struct pollfd *fds = walk->entries;
+		unsigned int j;
+
+		for (j = 0; j < walk->len; j++)
+			ufds[j].revents = fds[j].revents;
+		ufds += walk->len;
+	}
+	err = fdcount;
+out_fds:
+	walk = head->next;
+	while (walk) {
+		struct poll_list *pos = walk;
+
+		walk = walk->next;
+		kfree(pos);
+	}
+	return err;
+}
+#endif
 
 static long do_restart_poll(struct restart_block *restart_block)
 {

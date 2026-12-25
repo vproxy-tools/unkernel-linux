@@ -132,18 +132,40 @@ static unsigned int pty_write_room(struct tty_struct *tty)
 }
 
 /* Set the lock flag on a pty */
-static int pty_set_lock(struct tty_struct *tty, int __user *arg)
+static int pty_set_lock_value(struct tty_struct *tty, int val)
 {
-	int val;
-
-	if (get_user(val, arg))
-		return -EFAULT;
 	if (val)
 		set_bit(TTY_PTY_LOCK, &tty->flags);
 	else
 		clear_bit(TTY_PTY_LOCK, &tty->flags);
 	return 0;
 }
+
+static int pty_set_lock(struct tty_struct *tty, int __user *arg)
+{
+	int val;
+
+	if (get_user(val, arg))
+		return -EFAULT;
+	return pty_set_lock_value(tty, val);
+}
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_pty_ioctl(struct tty_struct *tty, unsigned int cmd, void *arg)
+{
+	if (tty->driver->type != TTY_DRIVER_TYPE_PTY)
+		return -ENOIOCTLCMD;
+	switch (cmd) {
+	case TIOCGPTN:
+		memcpy(arg, &tty->index, sizeof(tty->index));
+		return 0;
+	case TIOCSPTLCK:
+		return pty_set_lock_value(tty, *(int *)arg);
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+#endif
 
 static int pty_get_lock(struct tty_struct *tty, int __user *arg)
 {
