@@ -1477,7 +1477,8 @@ static int native_validate(struct linux_binprm *bprm)
 	struct elfhdr eh;
 
 	memcpy(&eh, bprm->buf, sizeof(eh));
-	return ukn_validate_elf(bprm->file, &eh, NATIVE_APP_ARCH, true);
+	return ukn_validate_elf_ex(bprm->file, &eh, NATIVE_APP_ARCH, true,
+				   uk_native_only_enabled());
 }
 
 static long native_stage_exec(struct native_task *n, struct ukn_exec *exec);
@@ -2851,7 +2852,7 @@ static long native_open(struct native_task *n, struct ukn_request *req, struct u
 	/* The immutable snapshot includes one NUL, never a host pointer. */
 	if (strnlen(path, path_len) != path_len - 1)
 		return -EINVAL;
-	if (ukn_runtime_path(NATIVE_APP_ARCH, path)) {
+	if (!uk_native_only_enabled() && ukn_runtime_path(NATIVE_APP_ARCH, path)) {
 		struct file *file;
 
 		if (strict && how.mode)

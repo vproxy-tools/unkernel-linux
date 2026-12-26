@@ -20,6 +20,9 @@
 #include <linux/rhashtable.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/statfs.h>
+#include <uapi/linux/mount.h>
+#include <linux/rculist.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
 #include <linux/workqueue.h>
@@ -238,12 +241,46 @@ u64 kwfile_native_token(struct file *file)
 	return file->f_op == &kwfile_ops && kf->native_exec ? kf->token : 0;
 }
 
+u64 kwfile_host_token(struct file *file)
+{
+	struct kwfile *kf = file->private_data;
+
+	return file->f_op == &kwfile_ops ? kf->token : 0;
+}
+
+struct kwfile_submount {
+	struct list_head list;
+	struct rcu_head rcu;
+	struct dentry *dentry;
+	size_t len;
+	bool is_dir;
+	bool virtual_only;
+	char relpath[];
+};
+
+struct kwfile_stub_ref {
+	struct list_head list;
+	struct dentry *dentry;
+};
+
+struct kwfile_sb_info {
+	struct file *root_file;
+	spinlock_t lock;
+	struct list_head submounts;
+	struct list_head stubs;
+	bool has_nested_submount;
+};
+
+static inline struct kwfile_sb_info *kwfile_sbi(struct super_block *sb)
+{
+	return sb->s_fs_info;
+}
+
 static struct file_system_type kwfilefs;
 
 bool kwfile_mount(const struct path *path)
 {
-	return path->mnt->mnt_sb->s_type == &kwfilefs &&
-	       path->dentry == path->mnt->mnt_sb->s_root;
+	return path->mnt->mnt_sb->s_type == &kwfilefs;
 }
 
 const struct path *kwfile_root(struct file *file)
@@ -609,6 +646,95 @@ int kwfile_chown(struct filename *name, struct file *file, uid_t user, gid_t gro
 	    (group != (gid_t)-1 && !gid_valid(gid)))
 		return -EINVAL;
 	return kwfile_modify(&req, name, file);
+}
+
+int kwfile_statfs(struct filename *name, struct file *file, struct kstatfs *st)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_STATFS,
+		.len = sizeof(struct uk_file_statfs),
+	};
+	struct kwfile_wait *w;
+	struct uk_file_statfs s;
+	struct file *target_file = name ? name->kw_dir : file;
+	long rc;
+
+	if (name && name->kw_path) {
+		struct kstat check;
+
+		rc = kwfile_stat(name, NULL, 0, &check);
+		if (rc)
+			return rc;
+	}
+	if (!target_file || !kwfile_is_host(target_file))
+		return -EINVAL;
+	w = kwfile_alloc(sizeof(s));
+	if (!w)
+		return -ENOMEM;
+	req.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN;
+	req.target[0].token = kwfile_token(target_file);
+	rc = kwfile_submit(&req, w);
+	if (!rc) {
+		rc = w->reply.result;
+		if (rc >= 0) {
+			if (rc || w->reply.data_len != sizeof(s)) {
+				rc = -EIO;
+			} else {
+				memcpy(&s, w->data, sizeof(s));
+				memset(st, 0, sizeof(*st));
+				st->f_type = s.type ?: 0x4b574653;
+				st->f_bsize = s.bsize ?: 4096;
+				st->f_blocks = s.blocks;
+				st->f_bfree = s.bfree;
+				st->f_bavail = s.bavail;
+				st->f_files = s.files;
+				st->f_ffree = s.ffree;
+				st->f_namelen = s.namelen ?: NAME_MAX;
+				st->f_frsize = s.frsize ?: st->f_bsize;
+				st->f_flags = s.flags;
+				rc = 0;
+			}
+		}
+	}
+	kwfile_put(w);
+	return rc;
+}
+
+int kwfile_utimens(struct filename *name, struct file *file,
+		   const struct timespec64 *times, int flags)
+{
+	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_UTIMENS };
+	struct uk_file_utimens *ut;
+	int rc;
+
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+		return -EINVAL;
+	if (flags & AT_SYMLINK_NOFOLLOW)
+		req.flags |= UK_FILE_NOFOLLOW;
+	ut = kmalloc(sizeof(*ut), GFP_KERNEL);
+	if (!ut)
+		return -ENOMEM;
+	if (!times) {
+		ut->atime_sec = 0;
+		ut->atime_nsec = UK_FILE_UTIME_NOW;
+		ut->mtime_sec = 0;
+		ut->mtime_nsec = UK_FILE_UTIME_NOW;
+	} else {
+		ut->atime_sec = times[0].tv_sec;
+		ut->atime_nsec = times[0].tv_nsec == UTIME_NOW ? UK_FILE_UTIME_NOW :
+				 times[0].tv_nsec == UTIME_OMIT ? UK_FILE_UTIME_OMIT :
+				 (u64)times[0].tv_nsec;
+		ut->mtime_sec = times[1].tv_sec;
+		ut->mtime_nsec = times[1].tv_nsec == UTIME_NOW ? UK_FILE_UTIME_NOW :
+				 times[1].tv_nsec == UTIME_OMIT ? UK_FILE_UTIME_OMIT :
+				 (u64)times[1].tv_nsec;
+	}
+	req.len = sizeof(*ut);
+	req.data_gpa = uk_ptr_to_gpa(ut, sizeof(*ut));
+	kwfile_target(req.target, name, file);
+	rc = kwfile_modify(&req, name, file);
+	kfree(ut);
+	return rc;
 }
 
 /*
@@ -993,9 +1119,47 @@ static int kwfile_iterate(struct file *file, struct dir_context *ctx)
 		if (!kf->batch) {
 			if (emitted && (!ctx->count || signal_pending(current)))
 				return 0;
-			rc = kwfile_fetch_dir(kf, ctx->pos, ctx->count);
-			if (rc <= 0)
-				return rc;
+			if (ctx->pos < (1LL << 60)) {
+				rc = kwfile_fetch_dir(kf, ctx->pos, ctx->count);
+				if (rc < 0)
+					return rc;
+				if (rc == 0) {
+					if (!kf->at_root || !kf->root.mnt)
+						return 0;
+					ctx->pos = (1LL << 60);
+				}
+			}
+			if (ctx->pos >= (1LL << 60)) {
+				struct kwfile_sb_info *sbi = kwfile_sbi(kf->root.mnt->mnt_sb);
+				struct kwfile_submount *sm;
+				s64 idx = ctx->pos - (1LL << 60), cur = 0;
+
+				rcu_read_lock();
+				list_for_each_entry_rcu(sm, &sbi->submounts, list) {
+					char vname[NAME_MAX + 1];
+					size_t vlen;
+					unsigned char vtype;
+					u64 vino;
+
+					if (!sm->virtual_only || strchr(sm->relpath, '/'))
+						continue;
+					if (cur++ < idx)
+						continue;
+					vlen = min_t(size_t, sm->len, NAME_MAX);
+					memcpy(vname, sm->relpath, vlen);
+					vname[vlen] = '\0';
+					vtype = sm->is_dir ? DT_DIR : DT_REG;
+					vino = d_inode(sm->dentry)->i_ino;
+					rcu_read_unlock();
+					if (!dir_emit(ctx, vname, vlen, vino, vtype))
+						return 0;
+					ctx->pos = (1LL << 60) + cur;
+					emitted = true;
+					rcu_read_lock();
+				}
+				rcu_read_unlock();
+				return 0;
+			}
 		}
 
 		left = kf->batch->reply.result - kf->cursor;
@@ -1145,6 +1309,7 @@ static struct file *kwfile_description(struct kwfile *kf, struct vfsmount *mnt,
 		iput(inode);
 		return file;
 	}
+	file->f_path.dentry->d_op = &kwfile_dops;
 	file->private_data = kf;
 	return file;
 }
@@ -1258,13 +1423,14 @@ out:
 int kwfile_resolve(struct filename *name, const struct path *root, const char **path,
 		   bool follow, char **expanded)
 {
+	struct kwfile_sb_info *sbi = kwfile_sbi(root->mnt->mnt_sb);
 	struct file *base = name->kw_dir;
 	const char *p = *path, *q;
 
 	if (!base || !kwfile_is_host(base)) {
 		if (base)
 			fput(base);
-		base = get_file(root->mnt->mnt_sb->s_fs_info);
+		base = get_file(sbi->root_file);
 		name->kw_dir = base;
 	}
 scan:
@@ -1299,6 +1465,16 @@ scan:
 			while (*q == '/')
 				q++;
 			p = q;
+			if (*p && (((struct kwfile *)base->private_data)->at_root ||
+				   READ_ONCE(sbi->has_nested_submount))) {
+				struct dentry *sub = kwfile_submount_match(root->mnt->mnt_sb, base, p,
+									   NULL, NULL, NULL);
+				if (sub) {
+					dput(sub);
+					*path = p;
+					return 3;
+				}
+			}
 		} else {
 			if (name->kw_links && (*end || follow) &&
 			    !(end - q == 1 && *q == '.')) {
@@ -1465,16 +1641,29 @@ int kwfile_rename(struct filename *old, struct filename *new, unsigned int flags
 	return kwfile_modify(&req, old, NULL);
 }
 
+int kwfile_link(struct filename *old, struct filename *new, int flags)
+{
+	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_LINK };
+
+	if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH))
+		return -EINVAL;
+	if (!old->kw_path || !new->kw_path)
+		return -EOPNOTSUPP;
+	kwfile_target(&req.target[0], old, NULL);
+	kwfile_target(&req.target[1], new, NULL);
+	return kwfile_modify(&req, new, NULL);
+}
+
 static struct file *kwfile_open(struct filename *name, const struct open_how *how,
 				const char *label)
 {
 	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_OPEN };
-	int flags = how->flags;
+	int flags = how->flags & ~O_NOATIME;
 
 	if ((flags & O_PATH) && (!uk_native_proxy_enabled() ||
 				 ((flags & O_NOFOLLOW) && !(flags & O_DIRECTORY))))
 		return ERR_PTR(-EOPNOTSUPP);
-	if (how->resolve || how->flags & ~(u64)(O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
+	if (how->resolve || (how->flags & ~O_NOATIME) & ~(u64)(O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
 	    O_LARGEFILE | O_PATH | O_NOCTTY | O_NONBLOCK | O_APPEND | O_EXCL | O_SYNC |
 	    O_ACCMODE | O_TRUNC | O_CREAT))
 		return ERR_PTR(-EOPNOTSUPP);
@@ -1809,14 +1998,14 @@ long kwfile_getcwd(char __user *buf, unsigned long size, struct file *dir,
 	return rc;
 }
 
-static struct dentry *kwfile_unsupported(struct inode *dir, struct dentry *dentry,
+static struct dentry *kwfile_stub_lookup(struct inode *dir, struct dentry *dentry,
 					 unsigned int flags)
 {
-	return ERR_PTR(-EOPNOTSUPP);
+	return ERR_PTR(-ENOENT);
 }
 
 /* Unsupported metadata operations must not mutate the placeholder
- * inode when the path ends exactly at a mount root (e.g. utimensat).
+ * inode when the path ends exactly at a mount root.
  */
 static int kwfile_root_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			       struct iattr *attr)
@@ -1825,9 +2014,398 @@ static int kwfile_root_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 }
 
 static const struct inode_operations kwfile_root_ops = {
-	.lookup = kwfile_unsupported,
+	.lookup = kwfile_stub_lookup,
 	.setattr = kwfile_root_setattr,
 };
+
+static const struct inode_operations kwfile_stub_file_ops = {
+	.setattr = kwfile_root_setattr,
+};
+
+static struct inode *kwfile_make_stub_inode(struct super_block *sb, bool is_file)
+{
+	struct inode *inode = new_inode(sb);
+
+	if (!inode)
+		return NULL;
+	inode->i_ino = get_next_ino();
+	inode->i_mode = is_file ? (S_IFREG | 0644) : (S_IFDIR | 0755);
+	inode->i_op = is_file ? &kwfile_stub_file_ops : &kwfile_root_ops;
+	inode->i_flags |= S_NOATIME;
+	simple_inode_init_ts(inode);
+	set_nlink(inode, is_file ? 1 : 2);
+	return inode;
+}
+
+int kwfile_stub_relpath(struct dentry *dentry, char *buf, size_t size)
+{
+	struct dentry *root = dentry->d_sb->s_root;
+	struct dentry *d = dentry;
+	size_t pos = size;
+
+	if (!size)
+		return -ENAMETOOLONG;
+	buf[--pos] = '\0';
+	if (d == root) {
+		memmove(buf, buf + pos, 1);
+		return 0;
+	}
+	while (d != root) {
+		struct dentry *parent = d->d_parent;
+		size_t nlen;
+
+		if (parent == d)
+			return -EINVAL;
+		nlen = d->d_name.len;
+		if (pos < nlen + (buf[pos] ? 1 : 0))
+			return -ENAMETOOLONG;
+		if (buf[pos])
+			buf[--pos] = '/';
+		pos -= nlen;
+		memcpy(buf + pos, d->d_name.name, nlen);
+		d = parent;
+	}
+	memmove(buf, buf + pos, size - pos);
+	return (int)(size - pos - 1);
+}
+
+static bool kwfile_host_exists(struct file *root_file, const char *relpath, size_t len)
+{
+	struct uk_host_file_req req = {
+		.op = UK_HOST_FILE_OP_STAT,
+		.flags = UK_FILE_NOFOLLOW,
+		.len = sizeof(struct uk_file_stat),
+		.target[0].target_kind = UK_HOST_FILE_TARGET_PATH,
+		.target[0].dir_token = kwfile_token(root_file),
+		.target[0].path_len = len,
+		.target[0].path_gpa = uk_ptr_to_gpa(relpath, len),
+	};
+	struct kwfile_wait *w = kwfile_alloc(sizeof(struct uk_file_stat));
+	bool exists = false;
+	long rc;
+
+	if (!w)
+		return true;
+	rc = kwfile_submit(&req, w);
+	if (!rc)
+		exists = (w->reply.result == 0 &&
+			  w->reply.data_len == sizeof(struct uk_file_stat));
+	kwfile_put(w);
+	return exists;
+}
+
+void kwfile_submount_add(struct dentry *dentry)
+{
+	struct super_block *sb = dentry->d_sb;
+	struct kwfile_sb_info *sbi;
+	struct kwfile_submount *sm, *pos;
+	char *buf;
+	int len;
+
+	if (sb->s_type != &kwfilefs || dentry == sb->s_root)
+		return;
+	sbi = kwfile_sbi(sb);
+	if (!sbi)
+		return;
+	buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!buf)
+		return;
+	len = kwfile_stub_relpath(dentry, buf, PATH_MAX);
+	if (len <= 0) {
+		kfree(buf);
+		return;
+	}
+	sm = kmalloc(sizeof(*sm) + len + 1, GFP_KERNEL);
+	if (!sm) {
+		kfree(buf);
+		return;
+	}
+	sm->dentry = dentry;
+	sm->len = len;
+	sm->is_dir = d_is_dir(dentry);
+	sm->virtual_only = !memchr(buf, '/', len) &&
+			   !kwfile_host_exists(sbi->root_file, buf, len);
+	memcpy(sm->relpath, buf, len + 1);
+	kfree(buf);
+
+	spin_lock(&sbi->lock);
+	list_for_each_entry(pos, &sbi->submounts, list) {
+		if (pos->dentry == dentry) {
+			spin_unlock(&sbi->lock);
+			kfree(sm);
+			return;
+		}
+	}
+	/* Keep sorted by descending length so deepest prefix matches first. */
+	list_for_each_entry(pos, &sbi->submounts, list) {
+		if (sm->len >= pos->len) {
+			list_add_tail_rcu(&sm->list, &pos->list);
+			goto added;
+		}
+	}
+	list_add_tail_rcu(&sm->list, &sbi->submounts);
+added:
+	if (memchr(sm->relpath, '/', sm->len))
+		WRITE_ONCE(sbi->has_nested_submount, true);
+	spin_unlock(&sbi->lock);
+}
+
+void kwfile_submount_del(struct dentry *dentry)
+{
+	struct super_block *sb = dentry->d_sb;
+	struct kwfile_sb_info *sbi;
+	struct kwfile_submount *sm;
+	bool has_nested = false;
+
+	if (sb->s_type != &kwfilefs || dentry == sb->s_root)
+		return;
+	sbi = kwfile_sbi(sb);
+	if (!sbi)
+		return;
+	spin_lock(&sbi->lock);
+	list_for_each_entry(sm, &sbi->submounts, list) {
+		if (sm->dentry == dentry) {
+			list_del_rcu(&sm->list);
+			kfree_rcu(sm, rcu);
+			break;
+		}
+	}
+	list_for_each_entry(sm, &sbi->submounts, list) {
+		if (memchr(sm->relpath, '/', sm->len)) {
+			has_nested = true;
+			break;
+		}
+	}
+	WRITE_ONCE(sbi->has_nested_submount, has_nested);
+	spin_unlock(&sbi->lock);
+}
+
+/* Match a path (possibly starting with redundant slashes or './') against a
+ * registered submount relative path (no leading/trailing '/').
+ * Returns true on match and sets *rest_out to the remainder after the match.
+ */
+static bool kwfile_prefix_match(const char *path, const char *rel, size_t rlen,
+				const char **rest_out, bool *had_slash)
+{
+	const char *p = path;
+	const char *r = rel;
+	const char *rend = rel + rlen;
+
+	while (*p == '/')
+		p++;
+	while (p[0] == '.' && (p[1] == '/' || p[1] == '\0')) {
+		p++;
+		while (*p == '/')
+			p++;
+	}
+	while (r < rend) {
+		const char *rnext = memchr(r, '/', rend - r);
+		size_t clen = rnext ? (size_t)(rnext - r) : (size_t)(rend - r);
+
+		if (strncmp(p, r, clen) != 0)
+			return false;
+		p += clen;
+		if (*p != '\0' && *p != '/')
+			return false;
+		r += clen;
+		if (r < rend) {
+			/* More components in rel: path must have '/' here. */
+			if (*p != '/')
+				return false;
+			while (*p == '/')
+				p++;
+			while (p[0] == '.' && (p[1] == '/' || p[1] == '\0')) {
+				p++;
+				while (*p == '/')
+					p++;
+			}
+			r++; /* skip '/' in rel */
+		}
+	}
+	if (had_slash)
+		*had_slash = (*p == '/');
+	while (*p == '/')
+		p++;
+	if (rest_out)
+		*rest_out = p;
+	return true;
+}
+
+struct dentry *kwfile_submount_match(struct super_block *sb, struct file *base,
+				     const char *path, const char **rest,
+				     bool *had_slash, bool *is_dir)
+{
+	struct kwfile_sb_info *sbi = kwfile_sbi(sb);
+	struct kwfile_submount *sm;
+	struct dentry *hit = NULL;
+	bool at_root = !base || !kwfile_is_host(base) ||
+		       ((struct kwfile *)base->private_data)->at_root;
+
+	if (!sbi || list_empty(&sbi->submounts) || !path || !*path)
+		return NULL;
+
+	if (at_root) {
+		rcu_read_lock();
+		list_for_each_entry_rcu(sm, &sbi->submounts, list) {
+			if (kwfile_prefix_match(path, sm->relpath, sm->len, rest, had_slash)) {
+				hit = dget(sm->dentry);
+				if (is_dir)
+					*is_dir = sm->is_dir;
+				break;
+			}
+		}
+		rcu_read_unlock();
+		return hit;
+	}
+
+	if (!READ_ONCE(sbi->has_nested_submount))
+		return NULL;
+
+	/* Relative lookup from a non-root dir when nested submounts (e.g.
+	 * /etc/resolv.conf) exist: resolve base's relative dir prefix.
+	 */
+	{
+		struct kwfile_wait *w = kwfile_alloc(UK_FILE_MAX_PATH);
+		int dlen;
+
+		if (!w)
+			return NULL;
+		dlen = kwfile_dirname(base, w);
+		if (dlen > 0) {
+			rcu_read_lock();
+			list_for_each_entry_rcu(sm, &sbi->submounts, list) {
+				if (sm->len > dlen && sm->relpath[dlen] == '/' &&
+				    !memcmp(sm->relpath, w->data, dlen)) {
+					if (kwfile_prefix_match(path, sm->relpath + dlen + 1,
+								sm->len - dlen - 1, rest, had_slash)) {
+						hit = dget(sm->dentry);
+						if (is_dir)
+							*is_dir = sm->is_dir;
+						break;
+					}
+				}
+			}
+			rcu_read_unlock();
+		}
+		kwfile_put(w);
+	}
+	return hit;
+}
+
+int kwfile_ensure_mountpoint(const char *path, const char *dev_name, unsigned long flags)
+{
+	struct path start = {};
+	struct super_block *sb;
+	struct kwfile_sb_info *sbi;
+	struct dentry *parent;
+	const char *p = path;
+	bool is_file = false;
+	int err = 0;
+
+	if (!path || !*path)
+		return -ENOENT;
+
+	if (flags & MS_BIND) {
+		struct path src;
+
+		if (dev_name && *dev_name &&
+		    kern_path(dev_name, LOOKUP_FOLLOW, &src) == 0) {
+			is_file = !d_is_dir(src.dentry);
+			path_put(&src);
+		}
+	}
+
+	if (*p == '/') {
+		get_fs_root(current->fs, &start);
+		while (*p == '/')
+			p++;
+	} else {
+		get_fs_pwd(current->fs, &start);
+	}
+
+	if (start.mnt->mnt_sb->s_type != &kwfilefs) {
+		path_put(&start);
+		return -ENOENT;
+	}
+
+	sb = start.mnt->mnt_sb;
+	sbi = kwfile_sbi(sb);
+	parent = dget(start.dentry);
+	path_put(&start);
+
+	while (*p) {
+		const char *end = strchrnul(p, '/');
+		size_t clen = end - p;
+		const char *next = end;
+		struct qstr q;
+		struct dentry *child;
+		bool leaf;
+
+		while (*next == '/')
+			next++;
+		leaf = (*next == '\0');
+
+		if (clen == 1 && p[0] == '.') {
+			p = next;
+			continue;
+		}
+		if (clen == 2 && p[0] == '.' && p[1] == '.') {
+			err = -EINVAL;
+			break;
+		}
+		if (clen > NAME_MAX) {
+			err = -ENAMETOOLONG;
+			break;
+		}
+		q = (struct qstr)QSTR_INIT(p, clen);
+		q.hash = full_name_hash(parent, q.name, q.len);
+
+		inode_lock(d_inode(parent));
+		child = d_lookup(parent, &q);
+		if (!child) {
+			struct inode *inode;
+			struct kwfile_stub_ref *sref;
+
+			child = d_alloc(parent, &q);
+			if (!child) {
+				inode_unlock(d_inode(parent));
+				err = -ENOMEM;
+				break;
+			}
+			inode = kwfile_make_stub_inode(sb, leaf && is_file);
+			if (!inode) {
+				dput(child);
+				inode_unlock(d_inode(parent));
+				err = -ENOMEM;
+				break;
+			}
+			sref = kmalloc(sizeof(*sref), GFP_KERNEL);
+			if (!sref) {
+				iput(inode);
+				dput(child);
+				inode_unlock(d_inode(parent));
+				err = -ENOMEM;
+				break;
+			}
+			d_add(child, inode);
+			sref->dentry = dget(child);
+			spin_lock(&sbi->lock);
+			list_add(&sref->list, &sbi->stubs);
+			spin_unlock(&sbi->lock);
+		} else if (d_mountpoint(child)) {
+			/* Already mounted at this prefix; let normal VFS walk into it. */
+			dput(child);
+			inode_unlock(d_inode(parent));
+			break;
+		}
+		inode_unlock(d_inode(parent));
+		dput(parent);
+		parent = child;
+		p = next;
+	}
+	dput(parent);
+	return err;
+}
 
 static int kwfile_fill_super(struct super_block *sb, struct fs_context *fc)
 {
@@ -1837,6 +2415,7 @@ static int kwfile_fill_super(struct super_block *sb, struct fs_context *fc)
 		.target[0].target_kind = UK_HOST_FILE_TARGET_EXPORT,
 	};
 	const char *id = fc->source;
+	struct kwfile_sb_info *sbi;
 	struct inode *inode;
 	struct file *file;
 
@@ -1846,9 +2425,17 @@ static int kwfile_fill_super(struct super_block *sb, struct fs_context *fc)
 	file = kwfile_acquire(&req, O_RDONLY | O_DIRECTORY, NULL, NULL);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
-	sb->s_fs_info = file;
+	sbi = kzalloc(sizeof(*sbi), GFP_KERNEL);
+	if (!sbi) {
+		fput(file);
+		return -ENOMEM;
+	}
+	sbi->root_file = file;
+	spin_lock_init(&sbi->lock);
+	INIT_LIST_HEAD(&sbi->submounts);
+	INIT_LIST_HEAD(&sbi->stubs);
+	sb->s_fs_info = sbi;
 	sb->s_magic = 0x4b574653;
-	set_default_d_op(sb, &kwfile_dops);
 	if (((struct kwfile *)file->private_data)->read_only)
 		sb->s_flags |= SB_RDONLY;
 	inode = new_inode(sb);
@@ -1866,11 +2453,28 @@ static int kwfile_fill_super(struct super_block *sb, struct fs_context *fc)
 
 static void kwfile_kill_sb(struct super_block *sb)
 {
-	struct file *file = sb->s_fs_info;
+	struct kwfile_sb_info *sbi = sb->s_fs_info;
 
+	if (sbi) {
+		struct kwfile_stub_ref *sref, *stmp;
+		struct kwfile_submount *sm, *mtmp;
+
+		list_for_each_entry_safe(sref, stmp, &sbi->stubs, list) {
+			list_del(&sref->list);
+			dput(sref->dentry);
+			kfree(sref);
+		}
+		list_for_each_entry_safe(sm, mtmp, &sbi->submounts, list) {
+			list_del(&sm->list);
+			kfree_rcu(sm, rcu);
+		}
+	}
 	kill_anon_super(sb);
-	if (file)
-		fput(file);
+	if (sbi) {
+		if (sbi->root_file)
+			fput(sbi->root_file);
+		kfree(sbi);
+	}
 }
 
 static int kwfile_get_tree(struct fs_context *fc)
@@ -1954,4 +2558,4 @@ static int __init kwfile_init(void)
 	}
 	return 0;
 }
-late_initcall(kwfile_init);
+fs_initcall(kwfile_init);

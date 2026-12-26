@@ -126,6 +126,11 @@ bool uk_host_wide_ino(void)
 	return boot.flags & UK_BOOT_FLAG_WIDE_INO;
 }
 
+bool uk_native_only_enabled(void)
+{
+	return boot.flags & UK_BOOT_FLAG_NATIVE_ONLY;
+}
+
 s64 uk_host_file(struct uk_host_file_req *req)
 {
 	if (!uk_host_file_enabled())
@@ -133,6 +138,12 @@ s64 uk_host_file(struct uk_host_file_req *req)
 	req->size = sizeof(*req);
 	return host3(UK_YIELD_HOST_FILE, uk_ptr_to_gpa(req, sizeof(*req)),
 		     sizeof(*req), 0);
+}
+
+s64 uk_native_stage_mmap(struct uk_native_mmap_arg *arg)
+{
+	return host3(UK_YIELD_NATIVE_STAGE_MMAP, uk_ptr_to_gpa(arg, sizeof(*arg)),
+		     0, 0);
 }
 
 bool uk_host_socket_enabled(void)

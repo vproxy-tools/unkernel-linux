@@ -93,12 +93,22 @@ static int do_utimes_path(int dfd, struct filename *name,
 	if (!(flags & AT_SYMLINK_NOFOLLOW))
 		lookup_flags |= LOOKUP_FOLLOW;
 
-	error = kwfile_reject(dfd, name);
+#ifdef CONFIG_KW_NATIVE
+	error = kwfile_route(dfd, name, false);
 	if (error)
-		return error;
+		return error < 0 ? error : kwfile_utimens(name, NULL, times, flags);
+#endif
 
 retry:
 	error = filename_lookup(dfd, name, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		error = kwfile_utimens(name, NULL, times, flags);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (error)
 		return error;
 	error = vfs_utimes(&path, times);
@@ -118,8 +128,10 @@ static int do_utimes_fd(int fd, struct timespec64 *times, int flags)
 	CLASS(fd, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
+#ifdef CONFIG_KW_NATIVE
 	if (kwfile_is_host(fd_file(f)))
-		return -EOPNOTSUPP;
+		return kwfile_utimens(NULL, fd_file(f), times, 0);
+#endif
 	return vfs_utimes(&fd_file(f)->f_path, times);
 }
 

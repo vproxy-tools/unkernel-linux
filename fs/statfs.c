@@ -102,12 +102,22 @@ int user_statfs(const char __user *pathname, struct kstatfs *st)
 	int error;
 	unsigned int lookup_flags = LOOKUP_FOLLOW|LOOKUP_AUTOMOUNT;
 	CLASS(filename, name)(pathname);
-	error = kwfile_reject(AT_FDCWD, name);
-	if (error)
+#ifdef CONFIG_KW_NATIVE
+	error = kwfile_route(AT_FDCWD, name, false);
+	if (error < 0)
 		return error;
+#endif
 
 retry:
 	error = filename_lookup(AT_FDCWD, name, lookup_flags, &path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		error = kwfile_statfs(name, NULL, st);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (!error) {
 		error = vfs_statfs(&path, st);
 		path_put(&path);
@@ -125,8 +135,10 @@ int fd_statfs(int fd, struct kstatfs *st)
 
 	if (fd_empty(f))
 		return -EBADF;
+#ifdef CONFIG_KW_NATIVE
 	if (kwfile_is_host(fd_file(f)))
-		return -EOPNOTSUPP;
+		return kwfile_statfs(NULL, fd_file(f), st);
+#endif
 	return vfs_statfs(&fd_file(f)->f_path, st);
 }
 
@@ -148,10 +160,17 @@ int uk_native_statfs(const char *path, struct statfs *out)
 
 	if (IS_ERR(name))
 		return PTR_ERR(name);
-	error = kwfile_reject(AT_FDCWD, name);
-	if (error)
+	error = kwfile_route(AT_FDCWD, name, false);
+	if (error < 0)
 		return error;
+retry:
 	error = filename_lookup(AT_FDCWD, name, LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT, &p, NULL);
+	if (error == 1) {
+		error = kwfile_statfs(name, NULL, &st);
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error ?: native_statfs_copy(&st, out);
+	}
 	if (error)
 		return error;
 	error = vfs_statfs(&p, &st);

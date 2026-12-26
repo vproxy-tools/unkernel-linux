@@ -12,6 +12,7 @@
 #include <linux/init_syscalls.h>
 #include <linux/security.h>
 #include "internal.h"
+#include "kwfile.h"
 
 int __init init_pivot_root(const char *new_root, const char *put_old)
 {
@@ -37,6 +38,11 @@ int __init init_mount(const char *dev_name, const char *dir_name,
 	int ret;
 
 	ret = kern_path(dir_name, LOOKUP_FOLLOW, &path);
+#ifdef CONFIG_KW_NATIVE
+	if (ret == -ENOENT &&
+	    kwfile_ensure_mountpoint(dir_name, dev_name, flags) == 0)
+		ret = kern_path(dir_name, LOOKUP_FOLLOW, &path);
+#endif
 	if (ret)
 		return ret;
 	ret = path_mount(dev_name, &path, type_page, flags, data_page);

@@ -13,9 +13,12 @@
 #define WASM_IRQ_FILE	16	/* Native host file completions */
 
 struct uk_host_file_req;
+struct uk_native_mmap_arg;
 bool uk_host_file_enabled(void);
 bool uk_host_wide_ino(void);
+bool uk_native_only_enabled(void);
 s64 uk_host_file(struct uk_host_file_req *req);
+s64 uk_native_stage_mmap(struct uk_native_mmap_arg *arg);
 
 struct file;
 void uk_native_install_fd(unsigned int fd, struct file *file);

@@ -100,6 +100,10 @@
 #include <linux/jump_label.h>
 #include <linux/kcsan.h>
 #include <linux/init_syscalls.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#include <uapi/linux/mount.h>
+#endif
 #include <linux/stackdepot.h>
 #include <linux/randomize_kstack.h>
 #include <linux/pidfs.h>
@@ -1677,7 +1681,10 @@ static noinline void __init kernel_init_freeable(void)
 	kunit_run_all_tests();
 
 	wait_for_initramfs();
-	console_on_rootfs();
+#ifdef CONFIG_KW_NATIVE
+	if (!uk_native_only_enabled())
+#endif
+		console_on_rootfs();
 
 	/*
 	 * check if there is an early userspace init.  If yes, let it do all
@@ -1692,6 +1699,23 @@ static noinline void __init kernel_init_freeable(void)
 		ramdisk_execute_command = NULL;
 		prepare_namespace();
 	}
+#ifdef CONFIG_KW_NATIVE
+	if (uk_native_only_enabled()) {
+		console_on_rootfs();
+		init_mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+		init_mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+		{
+			char *opt = kmalloc(PAGE_SIZE, GFP_KERNEL);
+			if (opt) {
+				strscpy_pad(opt, "mode=0755", PAGE_SIZE);
+				init_mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, opt);
+				strscpy_pad(opt, "mode=1777", PAGE_SIZE);
+				init_mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, opt);
+				kfree(opt);
+			}
+		}
+	}
+#endif
 
 	/*
 	 * Ok, we have completed the initial bootup, and

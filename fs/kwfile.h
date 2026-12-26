@@ -11,11 +11,19 @@ int kwfile_fionread(struct file *file, int *value);
 #include <linux/sched.h>
 
 u64 kwfile_native_token(struct file *file);
+u64 kwfile_host_token(struct file *file);
 int kwfile_resolve_exec(struct file *source, u64 *token);
 bool kwfile_mount(const struct path *path);
 const struct path *kwfile_root(struct file *file);
 int kwfile_resolve(struct filename *name, const struct path *root, const char **path,
 		   bool follow, char **expanded);
+int kwfile_ensure_mountpoint(const char *path, const char *dev_name, unsigned long flags);
+void kwfile_submount_add(struct dentry *dentry);
+void kwfile_submount_del(struct dentry *dentry);
+struct dentry *kwfile_submount_match(struct super_block *sb, struct file *base,
+				     const char *path, const char **rest,
+				     bool *had_slash, bool *is_dir);
+int kwfile_stub_relpath(struct dentry *dentry, char *buf, size_t size);
 struct open_flags;
 struct file *kwfile_openat(int dfd, struct filename *name, const struct open_flags *op,
 			   const struct open_how *how, bool exec);
@@ -40,12 +48,17 @@ int kwfile_symlink(struct filename *name, const char *text);
 int kwfile_mkdir(struct filename *name, umode_t mode);
 int kwfile_unlink(struct filename *name, int flags);
 int kwfile_rename(struct filename *old, struct filename *new, unsigned int flags);
+int kwfile_link(struct filename *old, struct filename *new, int flags);
 bool kwfile_is_host(struct file *file);
 int kwfile_chdir(struct filename *name, struct file *dir);
 int kwfile_stat(struct filename *name, struct file *file, int flags, struct kstat *stat);
+struct kstatfs;
+int kwfile_statfs(struct filename *name, struct file *file, struct kstatfs *st);
 int kwfile_chmod(struct filename *name, struct file *file, umode_t mode, int flags);
 int kwfile_chown(struct filename *name, struct file *file, uid_t user, gid_t group,
 		 int flags);
+int kwfile_utimens(struct filename *name, struct file *file,
+		   const struct timespec64 *times, int flags);
 int kwfile_readlink(struct filename *name, char __user *buf, int size);
 int kwfile_readlink_kernel(struct filename *name, char *buf, int size);
 int kwfile_truncate(struct filename *name, struct file *file, loff_t length);

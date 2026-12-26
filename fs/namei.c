@@ -2667,11 +2667,81 @@ too_long:
 		return -ENAMETOOLONG;
 	}
 joined:
+	/* If '..' from a nested submount landed on an intermediate stub dentry
+	 * inside kwfilefs, fold its relative path back onto sb->s_root.
+	 */
+	if (nd->path.dentry != nd->path.mnt->mnt_sb->s_root) {
+		char *joined = kmalloc(PATH_MAX, GFP_KERNEL);
+		int plen;
+
+		if (!joined)
+			return -ENOMEM;
+		plen = kwfile_stub_relpath(nd->path.dentry, joined, PATH_MAX);
+		if (plen < 0) {
+			kfree(joined);
+			return plen;
+		}
+		if (s && *s && !(s[0] == '.' && !s[1])) {
+			if (strlcat(joined, "/", PATH_MAX) >= PATH_MAX ||
+			    strlcat(joined, s, PATH_MAX) >= PATH_MAX) {
+				kfree(joined);
+				return -ENAMETOOLONG;
+			}
+		}
+		kfree(nd->kw_suffix);
+		s = nd->kw_suffix = joined;
+		dput(nd->path.dentry);
+		nd->path.dentry = dget(nd->path.mnt->mnt_sb->s_root);
+		nd->inode = nd->path.dentry->d_inode;
+		if (name->kw_dir) {
+			fput(name->kw_dir);
+			name->kw_dir = NULL;
+		}
+	}
+
 	for (;;) {
 		char *expanded = NULL;
+		struct dentry *sub;
+		const char *rest = NULL;
+		bool had_slash = false, is_dir = false;
+
+		sub = kwfile_submount_match(nd->path.mnt->mnt_sb, name->kw_dir, s,
+					    &rest, &had_slash, &is_dir);
+		if (sub) {
+			struct path target;
+
+			if (!is_dir && (had_slash || (rest && *rest))) {
+				dput(sub);
+				return -ENOTDIR;
+			}
+			if (name->kw_dir) {
+				fput(name->kw_dir);
+				name->kw_dir = NULL;
+			}
+			rc = handle_mounts(nd, sub, &target);
+			if (rc)
+				return rc;
+			if (target.mnt != nd->path.mnt) {
+				path_put(&nd->path);
+				nd->path = target;
+			} else {
+				dput(nd->path.dentry);
+				nd->path.dentry = target.dentry;
+			}
+			nd->inode = nd->path.dentry->d_inode;
+			if (rest && *rest) {
+				if (path)
+					*path = rest;
+				return 2;
+			}
+			nd->last_type = LAST_DOT;
+			return 3;
+		}
 
 		rc = kwfile_resolve(name, &nd->path, &s, nd->flags & LOOKUP_FOLLOW,
 				    &expanded);
+		if (rc == 3)
+			continue;
 		if (!expanded)
 			break;
 		kfree(nd->kw_suffix);
@@ -2738,6 +2808,8 @@ static int link_path_walk(const char *name, struct nameidata *nd)
 		err = kwfile_boundary(nd, &name, &depth);
 		if (err == 2)
 			continue;
+		if (err == 3)
+			return 0;
 		if (err)
 			return err;
 		nd->last.name = name;
@@ -6226,7 +6298,34 @@ int filename_linkat(int olddfd, struct filename *old,
 	if (flags & AT_SYMLINK_FOLLOW)
 		how |= LOOKUP_FOLLOW;
 retry:
-	error = filename_lookup(olddfd, old, how, &old_path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (old->kw_active && !*old->name && (flags & AT_EMPTY_PATH) &&
+	    old->kw_dir && kwfile_is_host(old->kw_dir)) {
+		error = 1;
+	} else
+#endif
+		error = filename_lookup(olddfd, old, how, &old_path, NULL);
+#ifdef CONFIG_KW_NATIVE
+	if (error == 1) {
+		struct qstr new_last;
+		enum last_type new_type;
+		struct vfsmount *old_mnt = old->kw_root.mnt ?: kwfile_root(old->kw_dir)->mnt;
+
+		error = filename_parentat(newdfd, new, (how & LOOKUP_REVAL),
+					  &new_path, &new_last, &new_type);
+		if (error)
+			return error;
+		error = -EXDEV;
+		if (old_mnt == new_path.mnt && new->kw_path)
+			error = kwfile_link(old, new, flags);
+		path_put(&new_path);
+		if (error == -ELOOP && (!old->kw_links || !new->kw_links)) {
+			old->kw_links = new->kw_links = true;
+			goto retry;
+		}
+		return error;
+	}
+#endif
 	if (error)
 		return error;
 
@@ -6273,9 +6372,12 @@ SYSCALL_DEFINE5(linkat, int, olddfd, const char __user *, oldname,
 	CLASS(filename_uflags, old)(oldname, flags);
 	CLASS(filename, new)(newname);
 #ifdef CONFIG_KW_NATIVE
-	int rc = kwfile_reject(olddfd, old) ?: kwfile_reject(newdfd, new);
+	int rc = kwfile_route(olddfd, old, false);
 
-	if (rc)
+	if (rc < 0)
+		return rc;
+	rc = kwfile_route(newdfd, new, false);
+	if (rc < 0)
 		return rc;
 #endif
 	return filename_linkat(olddfd, old, newdfd, new, flags);

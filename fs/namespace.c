@@ -37,6 +37,7 @@
 
 #include "pnode.h"
 #include "internal.h"
+#include "kwfile.h"
 
 /* Maximum number of mounts in a mount namespace */
 static unsigned int sysctl_mount_max __read_mostly = 100000;
@@ -964,6 +965,9 @@ mountpoint:
 	hlist_add_head(&m->node, &mp->m_list);
 	m->mp = no_free_ptr(mp);
 	read_sequnlock_excl(&mount_lock);
+#ifdef CONFIG_KW_NATIVE
+	kwfile_submount_add(dentry);
+#endif
 	return 0;
 }
 
@@ -978,6 +982,9 @@ static void maybe_free_mountpoint(struct mountpoint *mp, struct list_head *list)
 		spin_lock(&dentry->d_lock);
 		dentry->d_flags &= ~DCACHE_MOUNTED;
 		spin_unlock(&dentry->d_lock);
+#ifdef CONFIG_KW_NATIVE
+		kwfile_submount_del(dentry);
+#endif
 		dput_to_list(dentry, list);
 		hlist_del(&mp->m_hash);
 		kfree(mp);
@@ -4333,6 +4340,14 @@ int do_mount(const char *dev_name, const char __user *dir_name,
 	int ret;
 
 	ret = user_path_at(AT_FDCWD, dir_name, LOOKUP_FOLLOW, &path);
+#ifdef CONFIG_KW_NATIVE
+	if (ret == -ENOENT) {
+		CLASS(filename, name)(dir_name);
+		if (!IS_ERR(name) &&
+		    kwfile_ensure_mountpoint(name->name, dev_name, flags) == 0)
+			ret = user_path_at(AT_FDCWD, dir_name, LOOKUP_FOLLOW, &path);
+	}
+#endif
 	if (ret)
 		return ret;
 	return path_mount(dev_name, &path, type_page, flags, data_page);

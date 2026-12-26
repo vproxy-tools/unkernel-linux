@@ -198,8 +198,11 @@ static long native_path_kernel(struct native_task *n, struct ukn_slot *slot,
 		CLASS(filename_kernel, to)((const char *)a[3]);
 		if (IS_ERR(from))
 			return PTR_ERR(from);
-		int rc = kwfile_reject(a[0], from) ?: kwfile_reject(a[2], to);
-		if (rc)
+		int rc = kwfile_route(a[0], from, false);
+		if (rc < 0)
+			return rc;
+		rc = kwfile_route(a[2], to, false);
+		if (rc < 0)
 			return rc;
 		return filename_linkat(a[0], from, a[2], to, a[4]);
 	}

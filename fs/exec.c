@@ -1806,6 +1806,8 @@ static int search_binary_handler(struct linux_binprm *bprm)
 
 		if (token)
 			return uk_native_exec(bprm, token);
+		if (uk_native_only_enabled())
+			return -ENOEXEC;
 		if (uk_native_exec_blocked(bprm))
 			return -EOPNOTSUPP;
 	}

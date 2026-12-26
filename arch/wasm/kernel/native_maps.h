@@ -142,9 +142,29 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	ret = security_mmap_file(file, prot, flags);
 	if (ret)
 		return ret;
+	if (uk_native_only_enabled()) {
+		u64 host_token = kwfile_host_token(file);
+
+		if (host_token) {
+			struct uk_native_mmap_arg marg = {
+				.token = host_token,
+				.task = n->task,
+				.id = req->id,
+				.slot = n->slot,
+				.generation = n->generation,
+				.flags = (prot & PROT_EXEC) ? 0 : UKN_MMAP_F_NOEXEC,
+			};
+
+			if (uk_native_stage_mmap(&marg) == 0) {
+				resp->arg = (noexec ? UKN_MMAP_F_NOEXEC : 0) |
+					    UKN_MMAP_F_HOST_BACKED;
+				return 1;
+			}
+		}
+	}
 	ret = native_register_map(n->runtime->family, file, offset);
 	if (ret > 0)
-		resp->arg = noexec;
+		resp->arg = noexec ? UKN_MMAP_F_NOEXEC : 0;
 	return ret;
 }
 
