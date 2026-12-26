@@ -1591,6 +1591,15 @@ static int __ref kernel_init(void *unused)
 
 	do_sysctl_args();
 
+#ifdef CONFIG_KW_NATIVE
+	if (uk_native_only_enabled()) {
+		ret = uk_native_kernel_exec_kwbox();
+		if (!ret)
+			return 0;
+		panic("Native-Only kwbox init failed (error %d).", ret);
+	}
+#endif
+
 	if (ramdisk_execute_command) {
 		ret = run_init_process(ramdisk_execute_command);
 		if (!ret)
@@ -1700,21 +1709,8 @@ static noinline void __init kernel_init_freeable(void)
 		prepare_namespace();
 	}
 #ifdef CONFIG_KW_NATIVE
-	if (uk_native_only_enabled()) {
+	if (uk_native_only_enabled())
 		console_on_rootfs();
-		init_mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
-		init_mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
-		{
-			char *opt = kmalloc(PAGE_SIZE, GFP_KERNEL);
-			if (opt) {
-				strscpy_pad(opt, "mode=0755", PAGE_SIZE);
-				init_mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, opt);
-				strscpy_pad(opt, "mode=1777", PAGE_SIZE);
-				init_mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, opt);
-				kfree(opt);
-			}
-		}
-	}
 #endif
 
 	/*

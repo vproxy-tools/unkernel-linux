@@ -78,6 +78,9 @@
 
 #include <trace/events/task.h>
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include "uid16.h"
 
 #ifndef SET_UNALIGN_CTL
@@ -1437,6 +1440,27 @@ SYSCALL_DEFINE1(olduname, struct oldold_utsname __user *, name)
 		return -EFAULT;
 	if (override_release(name->release, sizeof(name->release)))
 		return -EFAULT;
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_sethostname(const char *name, int len)
+{
+	struct new_utsname *u;
+
+	if (!ns_capable(current->nsproxy->uts_ns->user_ns, CAP_SYS_ADMIN))
+		return -EPERM;
+	if (len < 0 || len > __NEW_UTS_LEN)
+		return -EINVAL;
+	add_device_randomness(name, len);
+	down_write(&uts_sem);
+	u = utsname();
+	if (len)
+		memcpy(u->nodename, name, len);
+	memset(u->nodename + len, 0, sizeof(u->nodename) - len);
+	uts_proc_notify(UTS_PROC_HOSTNAME);
+	up_write(&uts_sem);
 	return 0;
 }
 #endif

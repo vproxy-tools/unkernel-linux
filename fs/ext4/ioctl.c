@@ -28,6 +28,9 @@
 #include <trace/events/ext4.h>
 #include <linux/fserror.h>
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 typedef void ext4_update_sb_callback(struct ext4_sb_info *sbi,
 				     struct ext4_super_block *es,
 				     const void *arg);
@@ -1926,6 +1929,39 @@ resizefs_out:
 		return -ENOTTY;
 	}
 }
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_ext4_resize(struct file *filp, u64 n_blocks_count)
+{
+	struct inode *inode = file_inode(filp);
+	struct super_block *sb = inode->i_sb;
+	ext4_group_t o_group;
+	int err, err2;
+
+	if (sb->s_magic != EXT4_SUPER_MAGIC)
+		return -ENOTTY;
+	o_group = EXT4_SB(sb)->s_groups_count;
+	err = ext4_resize_begin(sb);
+	if (err)
+		return err;
+	err = mnt_want_write_file(filp);
+	if (err)
+		goto out;
+	err = ext4_resize_fs(sb, n_blocks_count);
+	if (EXT4_SB(sb)->s_journal) {
+		ext4_fc_mark_ineligible(sb, EXT4_FC_REASON_RESIZE, NULL);
+		jbd2_journal_lock_updates(EXT4_SB(sb)->s_journal);
+		err2 = jbd2_journal_flush(EXT4_SB(sb)->s_journal, 0);
+		jbd2_journal_unlock_updates(EXT4_SB(sb)->s_journal);
+		if (err == 0)
+			err = err2;
+	}
+	mnt_drop_write_file(filp);
+out:
+	ext4_resize_end(sb, o_group != EXT4_SB(sb)->s_groups_count);
+	return err;
+}
+#endif
 
 long ext4_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {

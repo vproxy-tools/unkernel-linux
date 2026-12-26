@@ -17,6 +17,27 @@ struct uk_native_mmap_arg;
 bool uk_host_file_enabled(void);
 bool uk_host_wide_ino(void);
 bool uk_native_only_enabled(void);
+const void *uk_boot_spec_data(size_t *size);
+void __noreturn wasm_halt_status(int code, int status);
+void __noreturn uk_native_init_exit(int status);
+int uk_native_kernel_exec_kwbox(void);
+int uk_native_mount(const char *dev_name, const char *dir_name,
+		    const char *type, unsigned long flags, const char *data);
+int uk_native_umount(const char *name, int flags);
+int uk_native_sethostname(const char *name, int len);
+int uk_native_setgroups(int gidsetsize, const gid_t *grouplist);
+int uk_native_getgroups(int gidsetsize, gid_t *grouplist);
+struct net;
+struct rtentry;
+int uk_native_ip_rt_ioctl(struct net *net, unsigned int cmd,
+			  struct rtentry *rt, const char *devname);
+struct file;
+int uk_native_vsock_ioctl(struct file *file, unsigned int cmd, void *arg);
+int uk_native_ext4_resize(struct file *file, u64 n_blocks_count);
+struct tty_struct;
+int uk_native_tty_jobctrl_ioctl(struct tty_struct *tty,
+				struct tty_struct *real_tty,
+				struct file *file, unsigned int cmd, void *arg);
 s64 uk_host_file(struct uk_host_file_req *req);
 s64 uk_native_stage_mmap(struct uk_native_mmap_arg *arg);
 
@@ -24,6 +45,8 @@ struct file;
 void uk_native_install_fd(unsigned int fd, struct file *file);
 struct file *uk_native_epoll_file(int flags);
 struct file *uk_native_eventfd_file(unsigned int count, int flags);
+struct file *uk_native_pidfd_file(pid_t pid_nr, unsigned int flags);
+struct file *uk_native_memfd_file(const char *kname_in, unsigned int flags);
 struct linux_binprm;
 struct open_how;
 struct iov_iter;
@@ -31,6 +54,7 @@ struct pollfd;
 bool uk_native_proxy_enabled(void);
 bool uk_native_exec_blocked(const struct linux_binprm *bprm);
 int uk_native_exec(struct linux_binprm *bprm, u64 token);
+int uk_native_exec_memfd(struct linux_binprm *bprm);
 int uk_native_prepare_emulation(struct linux_binprm *bprm);
 void uk_native_wait_exit(void);
 void uk_native_exit(void);

@@ -151,6 +151,18 @@ static void kwvsock_tx_work(struct work_struct *work)
 	}
 }
 
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_SMP)
+/* The last PID 1 write can be queued by a secondary CPU. Native host
+ * sends synchronously copy the packet, so wait for CPU 0 to hand it off
+ * before UK_YIELD_HALT stops all vCPUs.
+ */
+void kwvsock_flush_tx(void)
+{
+	if (kwvsock.tx_work.func)
+		flush_work(&kwvsock.tx_work);
+}
+#endif
+
 static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
 {
 	int len = skb->len;

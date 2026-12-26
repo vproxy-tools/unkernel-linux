@@ -109,6 +109,9 @@
 
 #include <linux/kmod.h>
 #include <linux/nsproxy.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include "tty.h"
 
 #undef TTY_DEBUG_HANGUP
@@ -2658,14 +2661,19 @@ static struct tty_struct *tty_pair_get_tty(struct tty_struct *tty)
 #ifdef CONFIG_KW_NATIVE
 int uk_native_tty_file_ioctl(struct file *file, unsigned int cmd, void *arg)
 {
-	struct tty_struct *tty;
+	struct tty_struct *tty, *real_tty;
+	int ret;
 
 	if (file->f_op->unlocked_ioctl != tty_ioctl)
 		return -ENOTTY;
 	tty = file_tty(file);
 	if (!tty)
 		return -ENOTTY;
-	return uk_native_tty_ioctl(tty, cmd, arg);
+	ret = uk_native_tty_ioctl(tty, cmd, arg);
+	if (ret != -ENOIOCTLCMD)
+		return ret;
+	real_tty = tty_pair_get_tty(tty);
+	return uk_native_tty_jobctrl_ioctl(tty, real_tty, file, cmd, arg);
 }
 #endif
 

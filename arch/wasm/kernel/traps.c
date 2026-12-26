@@ -22,6 +22,9 @@
 #include <asm/syscall.h>
 #include <asm/tlbflush.h>
 #include <asm/wasm.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include "native_user.h"
 
 /*
@@ -156,6 +159,11 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
 		if (unlikely(test_thread_flag(TIF_KW_NATIVE))) {
 			uk_native_user_loop(regs);
 			/* An exec can return on another CPU. Reload wasm_kw_cpu. */
+			continue;
+		}
+		if (unlikely(uk_native_only_enabled())) {
+			WARN_ON_ONCE(1);
+			force_sig(SIGSYS);
 			continue;
 		}
 #endif

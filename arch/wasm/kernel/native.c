@@ -8,8 +8,12 @@
 #include <linux/page_reporting.h>
 #include <linux/sched/task_stack.h>
 #include <linux/preempt.h>
+#include <linux/syscalls.h>
 #include <linux/smp.h>
 #include <linux/start_kernel.h>
+#if defined(CONFIG_KWVSOCK) && defined(CONFIG_SMP)
+#include <linux/virtio_vsock.h>
+#endif
 #include <asm/irq.h>
 #include <asm/irqflags.h>
 #include <asm/kwprof.h>
@@ -129,6 +133,18 @@ bool uk_host_wide_ino(void)
 bool uk_native_only_enabled(void)
 {
 	return boot.flags & UK_BOOT_FLAG_NATIVE_ONLY;
+}
+
+const void *uk_boot_spec_data(size_t *size)
+{
+	if (!boot.boot_spec_gpa || !boot.boot_spec_size) {
+		if (size)
+			*size = 0;
+		return NULL;
+	}
+	if (size)
+		*size = boot.boot_spec_size;
+	return uk_gpa_to_ptr(boot.boot_spec_gpa, boot.boot_spec_size);
 }
 
 s64 uk_host_file(struct uk_host_file_req *req)
@@ -353,6 +369,7 @@ void __init wasm_setup_cmdline(void)
 	strscpy(boot_command_line, cmd, len);
 }
 
+#ifdef CONFIG_BLK_DEV_INITRD
 void __init wasm_load_initrd(void)
 {
 	if (!boot.initrd_size)
@@ -362,9 +379,14 @@ void __init wasm_load_initrd(void)
 	if (memblock_reserve(boot.initrd_gpa, PAGE_ALIGN(boot.initrd_size)))
 		panic("Cannot reserve native initrd");
 }
+#endif
 
 void __init uk_native_reserve(void)
 {
+	if (boot.boot_spec_gpa && boot.boot_spec_size) {
+		if (memblock_reserve(boot.boot_spec_gpa, PAGE_ALIGN(boot.boot_spec_size)))
+			panic("Cannot reserve native boot_spec");
+	}
 	if (boot.flags & UK_BOOT_FLAG_NATIVE)
 		uk_native_reserve_pool(boot.nr_cpus);
 }
@@ -422,6 +444,22 @@ void wasm_dump_stacktrace(char *buffer, unsigned long max_size)
 {
 	if (max_size)
 		buffer[0] = 0;
+}
+
+void __noreturn wasm_halt_status(int code, int status)
+{
+	uk_check_stack(current);
+	host3(UK_YIELD_HALT, (u64)(u32)code, (u64)(u32)status, 1);
+	BUG();
+}
+
+void __noreturn uk_native_init_exit(int status)
+{
+	ksys_sync();
+#if defined(CONFIG_KWVSOCK) && defined(CONFIG_SMP)
+	kwvsock_flush_tx();
+#endif
+	wasm_halt_status(0, status);
 }
 
 void __noreturn wasm_halt(int code)

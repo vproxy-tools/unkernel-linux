@@ -289,4 +289,7 @@ void virtio_transport_deliver_tap_pkt(struct sk_buff *skb);
 int virtio_transport_purge_skbs(void *vsk, struct sk_buff_head *list);
 int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t read_actor);
 int virtio_transport_notify_set_rcvlowat(struct vsock_sock *vsk, int val);
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_KWVSOCK) && defined(CONFIG_SMP)
+void kwvsock_flush_tx(void);
+#endif
 #endif /* _LINUX_VIRTIO_VSOCK_H */

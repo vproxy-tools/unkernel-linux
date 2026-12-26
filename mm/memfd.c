@@ -501,6 +501,32 @@ struct file *memfd_alloc_file(const char *name, unsigned int flags)
 	return file;
 }
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+struct file *uk_native_memfd_file(const char *kname_in, unsigned int flags)
+{
+	char *name __free(kfree) = NULL;
+	size_t len;
+	int error;
+
+	if (!kname_in)
+		return ERR_PTR(-EFAULT);
+	error = sanitize_flags(&flags);
+	if (error < 0)
+		return ERR_PTR(error);
+	len = strnlen(kname_in, MFD_NAME_MAX_LEN + 1);
+	if (len > MFD_NAME_MAX_LEN)
+		return ERR_PTR(-EINVAL);
+	name = kmalloc(NAME_MAX + 1, GFP_KERNEL);
+	if (!name)
+		return ERR_PTR(-ENOMEM);
+	memcpy(name, MFD_NAME_PREFIX, MFD_NAME_PREFIX_LEN);
+	memcpy(name + MFD_NAME_PREFIX_LEN, kname_in, len);
+	name[MFD_NAME_PREFIX_LEN + len] = '\0';
+	return memfd_alloc_file(name, flags);
+}
+#endif
+
 SYSCALL_DEFINE2(memfd_create,
 		const char __user *, uname,
 		unsigned int, flags)

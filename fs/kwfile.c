@@ -1861,7 +1861,17 @@ int kwfile_resolve_exec(struct file *source, u64 *token)
 	struct file *exec_file;
 	int rc;
 
-	if (!source || source->f_op != &kwfile_ops)
+	if (!source)
+		return -EOPNOTSUPP;
+	if (source->f_op == &kwfile_dir_ops) {
+		struct kwfile *kf = source->private_data;
+
+		if (!kf->native_exec || path_noexec(&source->f_path))
+			return -EACCES;
+		*token = kf->token;
+		return 0;
+	}
+	if (source->f_op != &kwfile_ops)
 		return -EOPNOTSUPP;
 	if (!((struct kwfile *)source->private_data)->native_exec)
 		return -EOPNOTSUPP;

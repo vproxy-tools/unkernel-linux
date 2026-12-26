@@ -104,6 +104,11 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 				return -ESOCKTNOSUPPORT;
 			if (protocol != NETLINK_ROUTE)
 				return -EPROTONOSUPPORT;
+		} else if (first == AF_VSOCK) {
+			if (kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET)
+				return -ESOCKTNOSUPPORT;
+			if (protocol)
+				return -EPROTONOSUPPORT;
 		} else {
 			int expected = kind == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
 

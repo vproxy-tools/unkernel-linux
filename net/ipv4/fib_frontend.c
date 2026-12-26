@@ -48,6 +48,9 @@
 #include <net/lwtunnel.h>
 #include <trace/events/fib.h>
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #ifndef CONFIG_IP_MULTIPLE_TABLES
 
 static int __net_init fib4_rules_init(struct net *net)
@@ -643,6 +646,62 @@ static int rtentry_to_fib_config(struct net *net, int cmd, struct rtentry *rt,
  * Handle IP routing ioctl calls.
  * These are used to manipulate the routing tables
  */
+#ifdef CONFIG_KW_NATIVE
+int uk_native_ip_rt_ioctl(struct net *net, unsigned int cmd,
+			  struct rtentry *rt, const char *kdevname)
+{
+	struct fib_config cfg;
+	struct rtentry krt = *rt;
+	int err;
+
+	if (cmd != SIOCADDRT && cmd != SIOCDELRT)
+		return -EINVAL;
+	if (!ns_capable(net->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+
+	krt.rt_dev = NULL;
+	rtnl_net_lock(net);
+	err = rtentry_to_fib_config(net, cmd, &krt, &cfg);
+	if (err == 0 && kdevname && *kdevname) {
+		char devname[IFNAMSIZ];
+		char *colon;
+		struct net_device *dev;
+
+		strscpy(devname, kdevname, sizeof(devname));
+		colon = strchr(devname, ':');
+		if (colon)
+			*colon = 0;
+		dev = __dev_get_by_name(net, devname);
+		if (!dev) {
+			err = -ENODEV;
+		} else {
+			cfg.fc_oif = dev->ifindex;
+			cfg.fc_table = l3mdev_fib_table(dev);
+		}
+	}
+	if (err == 0) {
+		struct fib_table *tb;
+
+		if (cmd == SIOCDELRT) {
+			tb = fib_get_table(net, cfg.fc_table);
+			if (tb)
+				err = fib_table_delete(net, tb, &cfg, NULL);
+			else
+				err = -ESRCH;
+		} else {
+			tb = fib_new_table(net, cfg.fc_table);
+			if (tb)
+				err = fib_table_insert(net, tb, &cfg, NULL);
+			else
+				err = -ENOBUFS;
+		}
+	}
+	kfree(cfg.fc_mx);
+	rtnl_net_unlock(net);
+	return err;
+}
+#endif
+
 int ip_rt_ioctl(struct net *net, unsigned int cmd, struct rtentry *rt)
 {
 	struct fib_config cfg;

@@ -11,6 +11,9 @@
 #include <linux/tty.h>
 #include <linux/fcntl.h>
 #include <linux/uaccess.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include "tty.h"
 
 static int is_ignored(int sig)
@@ -558,6 +561,60 @@ static int tiocgsid(struct tty_struct *tty, struct tty_struct *real_tty, pid_t _
  * Called from tty_ioctl(). If tty is a pty then real_tty is the slave side,
  * if not then tty == real_tty.
  */
+#ifdef CONFIG_KW_NATIVE
+int uk_native_tty_jobctrl_ioctl(struct tty_struct *tty, struct tty_struct *real_tty,
+				struct file *file, unsigned int cmd, void *arg)
+{
+	switch (cmd) {
+	case TIOCNOTTY:
+		if (current->signal->tty != tty)
+			return -ENOTTY;
+		no_tty();
+		return 0;
+	case TIOCSCTTY:
+		return tiocsctty(real_tty, file, arg ? *(int *)arg : 0);
+	case TIOCGPGRP: {
+		pid_t pgrp;
+
+		if (tty == real_tty && current->signal->tty != real_tty)
+			return -ENOTTY;
+		scoped_guard(spinlock_irqsave, &real_tty->ctrl.lock)
+			pgrp = pid_vnr(real_tty->ctrl.pgrp);
+		*(int *)arg = pgrp;
+		return 0;
+	}
+	case TIOCSPGRP: {
+		struct pid *pgrp;
+		pid_t pgrp_nr = *(int *)arg;
+		int retval = tty_check_change(real_tty);
+
+		if (retval == -EIO)
+			return -ENOTTY;
+		if (retval)
+			return retval;
+		if (pgrp_nr < 0)
+			return -EINVAL;
+		guard(spinlock_irq)(&real_tty->ctrl.lock);
+		if (!current->signal->tty ||
+		    current->signal->tty != real_tty ||
+		    real_tty->ctrl.session != task_session(current))
+			return -ENOTTY;
+		guard(rcu)();
+		pgrp = find_vpid(pgrp_nr);
+		if (!pgrp)
+			return -ESRCH;
+		if (session_of_pgrp(pgrp) != task_session(current))
+			return -EPERM;
+		put_pid(real_tty->ctrl.pgrp);
+		real_tty->ctrl.pgrp = get_pid(pgrp);
+		return 0;
+	}
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+#endif
+
 long tty_jobctrl_ioctl(struct tty_struct *tty, struct tty_struct *real_tty,
 		       struct file *file, unsigned int cmd, unsigned long arg)
 {

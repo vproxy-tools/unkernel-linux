@@ -165,6 +165,9 @@
 #include <uapi/linux/vm_sockets.h>
 #include <uapi/asm-generic/ioctls.h>
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #define VSOCK_NET_MODE_STR_GLOBAL "global"
 #define VSOCK_NET_MODE_STR_LOCAL "local"
 
@@ -2784,6 +2787,25 @@ static long vsock_dev_do_ioctl(struct file *filp,
 
 	return retval;
 }
+
+#ifdef CONFIG_KW_NATIVE
+static const struct file_operations vsock_device_ops;
+int uk_native_vsock_ioctl(struct file *file, unsigned int cmd, void *arg)
+{
+	u32 cid;
+
+	if (file->f_op != &vsock_device_ops ||
+	    cmd != IOCTL_VM_SOCKETS_GET_LOCAL_CID)
+		return -ENOTTY;
+	cid = vsock_registered_transport_cid(&transport_g2h);
+	if (cid == VMADDR_CID_ANY)
+		cid = vsock_registered_transport_cid(&transport_h2g);
+	if (cid == VMADDR_CID_ANY)
+		cid = vsock_registered_transport_cid(&transport_local);
+	*(u32 *)arg = cid;
+	return 0;
+}
+#endif
 
 static long vsock_dev_ioctl(struct file *filp,
 			    unsigned int cmd, unsigned long arg)

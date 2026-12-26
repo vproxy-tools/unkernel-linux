@@ -108,6 +108,9 @@
 #include <linux/rseq.h>
 #include <uapi/linux/pidfd.h>
 #include <linux/pidfs.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include <linux/tick.h>
 #include <linux/unwind_deferred.h>
 #include <linux/pgalloc.h>
@@ -1919,6 +1922,35 @@ static inline void rcu_copy_process(struct task_struct *p)
  *         error, a negative error code is returned from the function and the
  *         last argument remains unchanged.
  */
+#ifdef CONFIG_KW_NATIVE
+struct file *uk_native_pidfd_file(pid_t pid_nr, unsigned int flags)
+{
+	struct pid *pid;
+	struct file *file;
+
+	if (flags & ~(PIDFD_NONBLOCK | PIDFD_THREAD))
+		return ERR_PTR(-EINVAL);
+	if (pid_nr <= 0)
+		return ERR_PTR(-EINVAL);
+	pid = find_get_pid(pid_nr);
+	if (!pid)
+		return ERR_PTR(-ESRCH);
+	scoped_guard(spinlock_irq, &pid->wait_pidfd.lock) {
+		if (!pid_has_task(pid, PIDTYPE_PID)) {
+			put_pid(pid);
+			return ERR_PTR(-ESRCH);
+		}
+		if (!(flags & PIDFD_THREAD) && !pid_has_task(pid, PIDTYPE_TGID)) {
+			put_pid(pid);
+			return ERR_PTR(-ENOENT);
+		}
+	}
+	file = pidfs_alloc_file(pid, flags | O_RDWR);
+	put_pid(pid);
+	return file;
+}
+#endif
+
 int pidfd_prepare(struct pid *pid, unsigned int flags, struct file **ret_file)
 {
 	struct file *pidfs_file;

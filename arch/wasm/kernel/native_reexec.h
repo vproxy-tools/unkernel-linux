@@ -54,7 +54,7 @@ static void native_wait_exiting_siblings(struct native_task *n)
  * The guest keeps the same binding and updates the outstanding request
  * after every continuation, including the final host exec result.
  */
-static long native_stage_exec(struct native_task *n, struct ukn_exec *exec)
+static long native_stage_exec(struct native_task *n, struct ukn_exec *exec, size_t image_len)
 {
 	struct ukn_request *req = n->exec->request;
 	struct ukn_request event;
@@ -70,7 +70,7 @@ static long native_stage_exec(struct native_task *n, struct ukn_exec *exec)
 	scoped_guard(spinlock_irqsave, &native_lock)
 		n->stage_id = req->id;
 	ret = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(exec, sizeof(*exec)),
-			     sizeof(*exec), 0);
+			     sizeof(*exec), image_len);
 	if (!ret)
 		ret = native_wait_request(n, &event, true);
 	scoped_guard(spinlock_irqsave, &native_lock)

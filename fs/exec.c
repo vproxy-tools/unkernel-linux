@@ -61,6 +61,7 @@
 #include <linux/kmod.h>
 #include <linux/fsnotify.h>
 #include <linux/fs_struct.h>
+#include <linux/shmem_fs.h>
 #include <linux/oom.h>
 #include <linux/compat.h>
 #include <linux/vmalloc.h>
@@ -1807,7 +1808,7 @@ static int search_binary_handler(struct linux_binprm *bprm)
 		if (token)
 			return uk_native_exec(bprm, token);
 		if (uk_native_only_enabled())
-			return -ENOEXEC;
+			return uk_native_exec_memfd(bprm);
 		if (uk_native_exec_blocked(bprm))
 			return -EOPNOTSUPP;
 	}
@@ -2075,6 +2076,91 @@ int uk_native_execveat(int fd, const char *path, const char *const *argv,
 		return PTR_ERR(filename);
 
 	return do_execveat_kernel(fd, filename, argv, envp, flags);
+}
+
+int uk_native_kernel_exec_kwbox(void)
+{
+	static const char *const argv[] = { "kwbox", "init", NULL };
+	static const char *const envp[] = {
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		NULL,
+	};
+	struct linux_binprm *bprm;
+	struct file *file;
+	int retval;
+
+	file = shmem_file_setup("kwbox", 0, EMPTY_VMA_FLAGS);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	retval = deny_write_access(file);
+	if (retval) {
+		fput(file);
+		return retval;
+	}
+	bprm = kzalloc_obj(*bprm);
+	if (!bprm) {
+		do_close_execat(file);
+		return -ENOMEM;
+	}
+	bprm->file = file;
+	bprm->filename = "/kwbox";
+	bprm->interp = bprm->filename;
+	retval = bprm_mm_init(bprm);
+	if (retval) {
+		free_bprm(bprm);
+		return retval;
+	}
+
+	bprm->argc = 2;
+	bprm->envc = 1;
+	retval = bprm_stack_limits(bprm);
+	if (retval < 0)
+		goto out_free;
+	retval = copy_string_kernel(bprm->filename, bprm);
+	if (retval < 0)
+		goto out_free;
+	bprm->exec = bprm->p;
+	retval = copy_strings_kernel(bprm->envc, envp, bprm);
+	if (retval < 0)
+		goto out_free;
+	retval = copy_strings_kernel(bprm->argc, argv, bprm);
+	if (retval < 0)
+		goto out_free;
+
+	retval = prepare_bprm_creds(bprm);
+	if (retval)
+		goto out_free;
+	check_unsafe_exec(bprm);
+	current->in_execve = 1;
+	sched_mm_cid_before_execve(current);
+	sched_exec();
+
+	retval = security_bprm_creds_for_exec(bprm);
+	if (retval)
+		goto out;
+
+	retval = uk_native_exec(bprm, ~0ULL);
+	if (retval < 0)
+		goto out;
+
+	sched_mm_cid_after_execve(current);
+	rseq_execve(current);
+	current->in_execve = 0;
+	user_events_execve(current);
+	acct_update_integrals(current);
+	task_numa_free(current, false);
+	free_bprm(bprm);
+	return 0;
+
+out:
+	if (bprm->point_of_no_return && !fatal_signal_pending(current))
+		force_fatal_sig(SIGSEGV);
+	sched_mm_cid_after_execve(current);
+	rseq_force_update();
+	current->in_execve = 0;
+out_free:
+	free_bprm(bprm);
+	return retval;
 }
 #endif
 

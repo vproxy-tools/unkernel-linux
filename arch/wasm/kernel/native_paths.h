@@ -140,6 +140,8 @@ static long native_path_kernel(struct native_task *n, struct ukn_slot *slot,
 					  (char *)slot->data, a[3]);
 	case __NR_chdir:
 		return uk_native_chdir((const char *)a[0]);
+	case __NR_umount2:
+		return uk_native_umount((const char *)a[0], (int)a[1]);
 	case __NR_truncate:
 		return uk_native_truncate((const char *)a[0], a[1]);
 	case __NR_faccessat:
@@ -271,6 +273,7 @@ static long native_path_call(struct native_task *n, struct ukn_request *req,
 		break;
 	case __NR_chdir:
 	case __NR_truncate:
+	case __NR_umount2:
 		first = 0;
 		break;
 	case __NR_symlinkat:

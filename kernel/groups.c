@@ -12,6 +12,9 @@
 #include <linux/vmalloc.h>
 #include <linux/uaccess.h>
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 struct group_info *groups_alloc(int gidsetsize)
 {
 	struct group_info *gi;
@@ -194,6 +197,54 @@ bool may_setgroups(void)
  *	SMP: Our groups are copy-on-write. We can set them safely
  *	without another task interfering.
  */
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_setgroups(int gidsetsize, const gid_t *grouplist)
+{
+	struct user_namespace *user_ns = current_user_ns();
+	struct group_info *group_info;
+	int i, retval;
+
+	if (!may_setgroups())
+		return -EPERM;
+	if ((unsigned int)gidsetsize > NGROUPS_MAX)
+		return -EINVAL;
+	group_info = groups_alloc(gidsetsize);
+	if (!group_info)
+		return -ENOMEM;
+	for (i = 0; i < gidsetsize; i++) {
+		kgid_t kgid = make_kgid(user_ns, grouplist[i]);
+
+		if (!gid_valid(kgid)) {
+			put_group_info(group_info);
+			return -EINVAL;
+		}
+		group_info->gid[i] = kgid;
+	}
+	groups_sort(group_info);
+	retval = set_current_groups(group_info);
+	put_group_info(group_info);
+	return retval;
+}
+
+int uk_native_getgroups(int gidsetsize, gid_t *grouplist)
+{
+	const struct cred *cred = current_cred();
+	struct user_namespace *user_ns = current_user_ns();
+	int i, count;
+
+	if (gidsetsize < 0)
+		return -EINVAL;
+	count = cred->group_info->ngroups;
+	if (gidsetsize) {
+		if (count > gidsetsize)
+			return -EINVAL;
+		for (i = 0; i < count; i++)
+			grouplist[i] = from_kgid_munged(user_ns, cred->group_info->gid[i]);
+	}
+	return count;
+}
+#endif
 
 SYSCALL_DEFINE2(setgroups, int, gidsetsize, gid_t __user *, grouplist)
 {

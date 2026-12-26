@@ -35,6 +35,9 @@
 #include <linux/pidfs.h>
 #include <linux/nstree.h>
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include "pnode.h"
 #include "internal.h"
 #include "kwfile.h"
@@ -2114,6 +2117,53 @@ int path_umount(const struct path *path, int flags)
 	mntput_no_expire(mnt);
 	return ret;
 }
+
+#ifdef CONFIG_KW_NATIVE
+int uk_native_mount(const char *dev_name, const char *dir_name,
+		    const char *type, unsigned long flags, const char *data)
+{
+	struct path path;
+	char *data_page = NULL;
+	int ret;
+
+	if (!dir_name || !*dir_name)
+		return -EINVAL;
+	if (data) {
+		data_page = kmalloc(PAGE_SIZE, GFP_KERNEL);
+		if (!data_page)
+			return -ENOMEM;
+		strscpy_pad(data_page, data, PAGE_SIZE);
+	}
+	ret = kern_path(dir_name, LOOKUP_FOLLOW, &path);
+	if (ret == -ENOENT &&
+	    kwfile_ensure_mountpoint(dir_name, dev_name, flags) == 0)
+		ret = kern_path(dir_name, LOOKUP_FOLLOW, &path);
+	if (!ret) {
+		ret = path_mount(dev_name, &path, type, flags, data_page);
+		path_put(&path);
+	}
+	kfree(data_page);
+	return ret;
+}
+
+int uk_native_umount(const char *name, int flags)
+{
+	int lookup_flags = LOOKUP_MOUNTPOINT;
+	struct path path;
+	int ret;
+
+	if (!name || !*name)
+		return -EINVAL;
+	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+		return -EINVAL;
+	if (!(flags & UMOUNT_NOFOLLOW))
+		lookup_flags |= LOOKUP_FOLLOW;
+	ret = kern_path(name, lookup_flags, &path);
+	if (ret)
+		return ret;
+	return path_umount(&path, flags);
+}
+#endif
 
 static int ksys_umount(char __user *name, int flags)
 {

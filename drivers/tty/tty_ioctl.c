@@ -946,6 +946,10 @@ int uk_native_tty_ioctl(struct tty_struct *tty, unsigned int cmd, void *arg)
 		memcpy(arg, &real_tty->winsize, sizeof(struct winsize));
 		return 0;
 	}
+	case TIOCSWINSZ:
+		if (real_tty->ops->resize)
+			return real_tty->ops->resize(real_tty, (struct winsize *)arg);
+		return tty_do_resize(real_tty, (struct winsize *)arg);
 	case FIONREAD: {
 		struct tty_ldisc *ld = tty_ldisc_ref_wait(tty);
 		int ret = 0;
