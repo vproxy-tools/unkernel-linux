@@ -1,0 +1,403 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (C) 2026 unkernel contributors */
+#ifndef WASM_NATIVE_SOCKET_H
+#define WASM_NATIVE_SOCKET_H
+
+#include <linux/in.h>
+#include <linux/in6.h>
+#include <linux/netlink.h>
+#include <linux/socket.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <net/sock.h>
+#include "../../../net/kwsock.h"
+#include "native_rights.h"
+#include "native_msg.h"
+
+/* Keep the address and its length in the thread's private metadata page.
+ * The host applies the caller's capacity only after the operation succeeds.
+ */
+struct native_address {
+	struct sockaddr_storage addr;
+	int len;
+};
+
+static int native_addr_out(struct ukn_sock *out, struct native_address __user *addr)
+{
+	int len;
+
+	if (get_user(len, &addr->len))
+		return -EFAULT;
+	if (len < 0 || len > sizeof(out->addr))
+		return -EIO;
+	if (len && copy_from_user(out->addr, &addr->addr, len))
+		return -EFAULT;
+	out->addrlen = len;
+	return 0;
+}
+
+static long native_socket_name(struct native_task *n, struct ukn_slot *slot, int nr,
+			       bool *push_meta)
+{
+	struct native_address __user *addr = n->buffer + UKN_DATA_SIZE;
+	unsigned int fd = READ_ONCE(slot->args[0]);
+	unsigned long ptr = (unsigned long)&addr->addr;
+	long ret;
+
+	BUILD_BUG_ON(sizeof(*addr) > PAGE_SIZE);
+	BUILD_BUG_ON(sizeof(addr->addr) != sizeof(slot->sock.addr));
+	if (nr == __NR_bind || nr == __NR_connect) {
+		int len = READ_ONCE(slot->sock.addrlen);
+
+		if (len < 0 || len > sizeof(addr->addr) || len != (int)READ_ONCE(slot->args[2]))
+			return -EINVAL;
+		if (len && copy_to_user(&addr->addr, slot->sock.addr, len))
+			return -EFAULT;
+		return native_syscall(n, nr, fd, ptr, len, 0);
+	}
+
+	if (put_user(sizeof(addr->addr), &addr->len))
+		return -EFAULT;
+	ret = native_syscall(n, nr, fd, ptr, (unsigned long)&addr->len, 0);
+	if (ret)
+		return ret;
+	ret = native_addr_out(&slot->sock, addr);
+	if (!ret)
+		*push_meta = true;
+	return ret;
+}
+
+/* The accepted file and its reserved number must stay unpublished until
+ * the peer address store succeeds. Do not exit with either still held.
+ */
+static int native_accept_copy(struct native_task *n, struct ukn_request *req)
+{
+	long ret = native_continue(n, req, UKN_COPY_ADDR, 1);
+
+	if (ret)
+		return ret;
+	if (req->result > 0 || req->result < -MAX_ERRNO)
+		return -EPROTO;
+	return req->result;
+}
+
+static long native_socket_install(struct native_task *n, struct ukn_request *req,
+				  struct ukn_slot *slot, int nr)
+{
+	struct native_address __user *addr = n->buffer + UKN_DATA_SIZE;
+	bool accept = nr != __NR_socket;
+	bool peer = accept && READ_ONCE(slot->args[1]);
+	int first = READ_ONCE(slot->args[0]); /* socket family or listening fd */
+	int type = READ_ONCE(slot->args[1]);
+	int protocol = READ_ONCE(slot->args[2]);
+	int flags = nr == __NR_accept4 ? (int)READ_ONCE(slot->args[3]) : 0;
+	struct file *listener = NULL, *file;
+	long fd, ret;
+
+	if (!accept) {
+		int kind = type & SOCK_TYPE_MASK;
+
+		if (first == AF_UNIX) {
+			if (kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET)
+				return -ESOCKTNOSUPPORT;
+		} else if (first == AF_NETLINK) {
+			if (kind != SOCK_RAW && kind != SOCK_DGRAM)
+				return -ESOCKTNOSUPPORT;
+			if (protocol != NETLINK_ROUTE)
+				return -EPROTONOSUPPORT;
+		} else {
+			int expected = kind == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
+
+			if (first != AF_INET && first != AF_INET6)
+				return -EAFNOSUPPORT;
+			if (kind != SOCK_STREAM && kind != SOCK_DGRAM)
+				return -ESOCKTNOSUPPORT;
+			if (protocol && protocol != expected)
+				return -EPROTONOSUPPORT;
+		}
+		flags = type & ~SOCK_TYPE_MASK;
+	}
+	if (flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK))
+		return -EINVAL;
+	if (peer && put_user(sizeof(addr->addr), &addr->len))
+		return -EFAULT;
+
+	/* As for open, do not hold the fd mutex over blocking operations. */
+	scoped_guard(mutex, &n->runtime->lock) {
+		fd = native_reserve_reported_fd(n, req, UKN_INSTALL_FD, flags);
+		if (fd < 0)
+			return fd;
+		if (accept)
+			listener = fget(first);
+	}
+	if (accept) {
+		struct proto_accept_arg arg = {};
+
+		ret = -EBADF;
+		if (!listener)
+			goto release;
+		if (READ_ONCE(n->cancelled) || READ_ONCE(n->exit_status) >= 0)
+			file = ERR_PTR(-EINTR);
+		else
+			file = do_accept(listener, &arg,
+					 peer ? (struct sockaddr __user *)&addr->addr : NULL,
+					 peer ? &addr->len : NULL, flags);
+		fput(listener);
+	} else {
+		file = __sys_socket_file(first, type, protocol);
+	}
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		goto release;
+	}
+	if (peer) {
+		ret = native_addr_out(&slot->sock, addr);
+		if (!ret)
+			ret = native_accept_copy(n, req);
+		if (ret) {
+			fput(file);
+			goto release;
+		}
+	}
+	uk_native_install_fd(fd, file);
+	return fd;
+release:
+	put_unused_fd(fd);
+	return ret;
+}
+
+/* kwsock delegates opaque option bytes to its provider. For local TCP
+ * and UDP keep only ordinary value options: in particular do not import
+ * embedded BPF pointers, namespace descriptors or zero-copy addresses.
+ */
+static bool native_socket_option_allowed(struct socket *sock, int level, int name)
+{
+#ifdef CONFIG_INET
+	if (kwsock_is_host(READ_ONCE(sock->ops)))
+		return true;
+#endif
+	if (name < 0)
+		return false;
+	switch (level) {
+	case SOL_SOCKET:
+		return name <= SO_RCVMARK && name != SO_ATTACH_FILTER &&
+		       name != SO_ATTACH_BPF && name != SO_ATTACH_REUSEPORT_CBPF &&
+		       name != SO_ATTACH_REUSEPORT_EBPF && name != SO_ZEROCOPY;
+	case SOL_TCP:
+		return name <= TCP_TX_DELAY && name != TCP_ZEROCOPY_RECEIVE && name != TCP_ULP;
+	case SOL_UDP:
+		return name <= UDP_GRO;
+	case SOL_NETLINK:
+		return (name >= NETLINK_ADD_MEMBERSHIP && name <= NETLINK_NO_ENOBUFS) ||
+		       (name >= NETLINK_LISTEN_ALL_NSID && name <= NETLINK_GET_STRICT_CHK);
+	case SOL_IP:
+		return name <= IP_UNICAST_IF;
+	case SOL_IPV6:
+		return name <= IPV6_DONTFRAG || name == IPV6_TCLASS || name == IPV6_RECVTCLASS;
+	default:
+		return false;
+	}
+}
+
+static long native_socket_option(struct native_task *n, const struct ukn_request *req,
+				 struct ukn_slot *slot, struct ukn_response *resp, int nr)
+{
+	struct ukn_sock *args = &slot->sock;
+	int level = READ_ONCE(slot->args[1]);
+	int name = READ_ONCE(slot->args[2]);
+	int cap = READ_ONCE(args->addrlen);
+	int __user *size = n->buffer + NATIVE_MAP_SIZE - sizeof(int);
+	void __user *buf = n->buffer;
+	struct socket *sock;
+	int len, ret;
+
+	if (cap < 0 || cap > UKN_DATA_SIZE)
+		return -EINVAL;
+	CLASS(fd, ref)((u32)READ_ONCE(slot->args[0]));
+	if (fd_empty(ref))
+		return -EBADF;
+	sock = sock_from_file(fd_file(ref));
+	if (!sock)
+		return -ENOTSOCK;
+	if (!native_socket_option_allowed(sock, level, name))
+		return -ENOPROTOOPT;
+	if (nr == __NR_setsockopt) {
+		if ((int)READ_ONCE(slot->args[4]) != cap || req->input_len != cap)
+			return -EINVAL;
+		if (cap && copy_to_user(buf, slot->data, cap))
+			return -EFAULT;
+		return do_sock_setsockopt(sock, false, level, name, USER_SOCKPTR(buf), cap);
+	}
+	if (clear_user(buf, cap) || put_user(cap, size))
+		return -EFAULT;
+	ret = do_sock_getsockopt(sock, false, level, name, USER_SOCKPTR(buf), USER_SOCKPTR(size));
+	if (ret)
+		return ret;
+	if (get_user(len, size))
+		return -EFAULT;
+	if (len < 0 || len > cap)
+		return -EIO;
+	if (len && copy_from_user(slot->data, buf, len))
+		return -EFAULT;
+	resp->arg = len ? 3 : 0;
+	resp->len = len;
+	return 0;
+}
+
+/* Use the same socket operations as sendto and recvfrom on a pinned
+ * description. A concurrent dup cannot change the stream/datagram rules
+ * between checking the accessible prefix and submitting the packet.
+ */
+static long native_socket_io(struct native_task *n, struct ukn_request *req,
+			     struct ukn_slot *slot, struct ukn_response *resp,
+			     int nr, bool *push_meta)
+{
+	bool send = nr == __NR_sendto;
+	bool address = READ_ONCE(slot->args[4]);
+	unsigned int flags = READ_ONCE(slot->args[3]);
+	size_t orig_len = READ_ONCE(slot->args[2]);
+	size_t len = min_t(u64, orig_len, UKN_DATA_SIZE);
+	struct ukn_response copy = {
+		.id = req->id, .arg = 1, .len = len,
+		.action = send ? UKN_COPY_IN : UKN_CHECK_OUT,
+	};
+	struct sockaddr_storage addr = {};
+	struct msghdr msg = {};
+	struct socket *sock;
+	u32 original = req->nr;
+	bool stream, discard;
+	size_t done;
+	long ret;
+
+	if (req->prepared) {
+		if (req->prepared != orig_len)
+			return -EPROTO;
+		req->result = req->prepared;
+	} else {
+		/* Empty datagrams can still wait for data. */
+		native_send(n, req, &copy, false);
+		native_recv(n, req);
+		if (req->type != UKN_COPIED || req->nr != original ||
+		    req->result < -MAX_ERRNO || req->result > (long)len)
+			do_exit(125 << 8);
+	}
+	if (READ_ONCE(n->cancelled))
+		return -EINTR;
+	CLASS(fd, ref)((u32)READ_ONCE(slot->args[0]));
+	if (fd_empty(ref))
+		return -EBADF;
+	sock = sock_from_file(fd_file(ref));
+	if (!sock)
+		return -ENOTSOCK;
+	stream = sock->type == SOCK_STREAM;
+	if (address)
+		msg.msg_name = &addr;
+	if (send && address) {
+		int size = READ_ONCE(slot->sock.addrlen);
+
+		if (size < 0 || size > sizeof(addr) || size != (int)READ_ONCE(slot->args[5]))
+			return -EINVAL;
+		memcpy(&addr, slot->sock.addr, size);
+		msg.msg_namelen = size;
+	}
+	if (fd_file(ref)->f_flags & O_NONBLOCK)
+		flags |= MSG_DONTWAIT;
+	if (send) {
+		/* Never queue a partial datagram or retain a reusable buffer. */
+		if (flags & MSG_ZEROCOPY)
+			return -EOPNOTSUPP;
+		if (!stream && orig_len > UKN_DATA_SIZE)
+			return -EMSGSIZE;
+		if (req->result < 0 || (!stream && req->result != len))
+			return -EFAULT;
+		len = req->result;
+		if (len && copy_to_user(n->buffer, slot->data, len))
+			return -EFAULT;
+		/* Input is in the Guest user buffer; free transport frame before blocking send. */
+		native_free_frame(n->frame, sizeof(*n->frame));
+		n->frame = NULL;
+		iov_iter_ubuf(&msg.msg_iter, ITER_SOURCE, n->buffer, len);
+		msg.msg_flags = flags & ~MSG_INTERNAL_SENDMSG_FLAGS;
+		return sock_sendmsg(sock, &msg);
+	}
+
+	/* TCP MSG_TRUNC discards data. UDP returns the packet length even
+	 * when the caller requested only a prefix.
+	 */
+	discard = stream && sock->sk->sk_family != AF_UNIX && (flags & MSG_TRUNC);
+	if (stream && !discard && req->result > 0)
+		len = req->result;
+	iov_iter_ubuf(&msg.msg_iter, ITER_DEST,
+		      req->result < 0 ? n->guard : n->buffer, len);
+	ret = sock_recvmsg(sock, &msg, flags);
+	if (ret < 0)
+		return ret;
+	done = discard ? 0 : min_t(size_t, len, ret);
+	if (done && ((long)done > req->result || copy_from_user(slot->data, n->buffer, done)))
+		return -EFAULT;
+	if (address) {
+		if (msg.msg_namelen < 0 || msg.msg_namelen > sizeof(addr))
+			return -EIO;
+		memcpy(slot->sock.addr, &addr, msg.msg_namelen);
+		slot->sock.addrlen = msg.msg_namelen;
+		*push_meta = true;
+	}
+	resp->arg = done ? 1 : 0;
+	resp->len = done;
+	return ret;
+}
+
+static long native_socket_call(struct native_task *n, struct ukn_request *req,
+			       struct ukn_slot *slot, struct ukn_response *resp,
+			       int nr, bool *push_meta)
+{
+	long ret;
+
+	if (req->result < 0)
+		return req->result;
+	switch (nr) {
+	case __NR_pipe2:
+	case __NR_socketpair:
+		ret = native_pair(n, req, slot, nr);
+		break;
+	case __NR_socket:
+	case __NR_accept:
+	case __NR_accept4:
+		ret = native_socket_install(n, req, slot, nr);
+		break;
+	case __NR_bind:
+	case __NR_connect:
+	case __NR_getsockname:
+	case __NR_getpeername:
+		ret = native_socket_name(n, slot, nr, push_meta);
+		break;
+	case __NR_listen:
+	case __NR_shutdown:
+	case __NR_setns:
+		ret = native_syscall(n, nr, READ_ONCE(slot->args[0]),
+				     (u32)READ_ONCE(slot->args[1]), 0, 0);
+		break;
+	case __NR_getsockopt:
+	case __NR_setsockopt:
+		ret = native_socket_option(n, req, slot, resp, nr);
+		break;
+	case __NR_sendmsg:
+	case __NR_recvmsg:
+	case __NR_sendmmsg:
+	case __NR_recvmmsg:
+		ret = native_messages(n, req, slot, nr, push_meta);
+		break;
+	case __NR_sendto:
+	case __NR_recvfrom:
+		ret = native_socket_io(n, req, slot, resp, nr, push_meta);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	/* Only the host can apply the native handler's SA_RESTART policy. */
+	if (ret == -ERESTARTSYS || ret == -ERESTARTNOINTR ||
+	    ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK)
+		return -EINTR;
+	return ret;
+}
+#endif

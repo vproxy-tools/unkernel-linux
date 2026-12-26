@@ -1906,6 +1906,10 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 }
 
 #include "native_paths.h"
+#ifdef CONFIG_NET
+#include "native_socket.h"
+#endif
+
 static long native_call(struct native_task *n, struct ukn_request *req,
 			struct ukn_response *resp, bool *push_meta)
 {
@@ -1917,6 +1921,10 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 	if (!slot)
 		return -ENOMEM;
 	switch (dec.cat) {
+#ifdef CONFIG_NET
+	case NATIVE_CAT_SOCK:
+		return native_socket_call(n, req, slot, resp, nr, push_meta);
+#endif
 	case NATIVE_CAT_MMAP:
 		return native_mmap(n, req, resp, slot);
 	case NATIVE_CAT_PATH:

@@ -895,6 +895,11 @@ int kwsock_getsockopt(struct socket *sock, int level, int optname,
 	};
 	int len, value = 0;
 
+	/* A partial recvmmsg can leave a guest-side error before the
+	 * provider gets another request. Consume that error exactly once.
+	 */
+	if (level == SOL_SOCKET && optname == SO_ERROR && READ_ONCE(sock->sk->sk_err))
+		return sk_getsockopt(sock->sk, level, optname, optval, optlen);
 	if (kwsock_timeout(level, optname) ||
 	    (level == SOL_SOCKET && (optname == SO_TYPE || optname == SO_DOMAIN ||
 				     optname == SO_ACCEPTCONN || optname == SO_RCVLOWAT)))
