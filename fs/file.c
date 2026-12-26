@@ -24,6 +24,9 @@
 #include <net/sock.h>
 #include <linux/init_task.h>
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include "internal.h"
 
 static noinline bool __file_ref_put_badval(file_ref_t *ref, unsigned long cnt)
@@ -611,6 +614,16 @@ out:
 	return error;
 }
 
+#ifdef CONFIG_KW_NATIVE
+/* Claim only the number that the host reserved, before any VFS side effect. */
+int uk_native_reserve_fd(unsigned int fd, unsigned int flags)
+{
+	if (fd >= rlimit(RLIMIT_NOFILE))
+		return -EMFILE;
+	return alloc_fd(fd, fd + 1, flags);
+}
+#endif
+
 int __get_unused_fd_flags(unsigned flags, unsigned long nofile)
 {
 	return alloc_fd(0, nofile, flags);
@@ -803,6 +816,19 @@ static inline void __range_close(struct files_struct *files, unsigned int fd,
 	}
 	spin_unlock(&files->file_lock);
 }
+
+#ifdef CONFIG_KW_NATIVE
+/* Complete a host-confirmed change to the shared table without a return
+ * to user mode while the native file table mutex is held.
+ */
+void uk_native_close_range(unsigned int first, unsigned int last, bool cloexec)
+{
+	if (cloexec)
+		__range_cloexec(current->files, first, last);
+	else
+		__range_close(current->files, first, last);
+}
+#endif
 
 /**
  * sys_close_range() - Close all file descriptors in a given range.

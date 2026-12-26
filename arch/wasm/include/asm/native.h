@@ -15,8 +15,15 @@ bool uk_host_file_enabled(void);
 bool uk_host_wide_ino(void);
 s64 uk_host_file(struct uk_host_file_req *req);
 
+struct file;
+void uk_native_install_fd(unsigned int fd, struct file *file);
+struct open_how;
 bool uk_native_proxy_enabled(void);
 void uk_native_exit(void);
+int uk_native_reserve_fd(unsigned int fd, unsigned int flags);
+void uk_native_close_range(unsigned int first, unsigned int last, bool cloexec);
+int uk_native_openat(unsigned int fd, int dfd, const char *path,
+		     const struct open_how *args, bool strict);
 
 struct task_struct;
 struct uk_yield_req;

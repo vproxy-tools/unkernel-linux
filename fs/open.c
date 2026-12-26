@@ -34,6 +34,9 @@
 #include <linux/mnt_idmapping.h>
 #include <linux/filelock.h>
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include "internal.h"
 #include "kwfile.h"
 
@@ -1512,6 +1515,44 @@ static int do_sys_openat2(int dfd, const char __user *filename,
 	return FD_ADD(how->flags, do_file_open(dfd, name, &op));
 #endif
 }
+
+#ifdef CONFIG_KW_NATIVE
+/* The host supplied a specific descriptor instead of FD_ADD. Preserve
+ * openat2's strict validation and resolution rules for guest VFS lookup.
+ */
+int uk_native_openat(unsigned int fd, int dfd, const char *path,
+		     const struct open_how *args, bool strict)
+{
+	struct open_how how = *args;
+	struct open_flags op;
+	struct file *file;
+	int ret;
+
+	if (!strict)
+		how = build_open_how(how.flags | O_LARGEFILE, how.mode);
+	else if (!(how.flags & O_PATH) && force_o_largefile())
+		how.flags |= O_LARGEFILE;
+
+	ret = build_open_flags(&how, &op);
+	if (ret)
+		return ret;
+	if (!*path && !(op.lookup_flags & LOOKUP_EMPTY))
+		return -ENOENT;
+	CLASS(filename_kernel, name)(path);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	ret = uk_native_reserve_fd(fd, how.flags);
+	if (ret < 0)
+		return ret;
+	file = kwfile_openat(dfd, name, &op, &how, false);
+	if (IS_ERR(file)) {
+		put_unused_fd(fd);
+		return PTR_ERR(file);
+	}
+	uk_native_install_fd(fd, file);
+	return fd;
+}
+#endif
 
 int do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 {
