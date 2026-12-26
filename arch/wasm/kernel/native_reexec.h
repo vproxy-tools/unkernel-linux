@@ -183,9 +183,14 @@ static int native_check_cross_state(struct files_struct *files, u32 *streams_out
 	if (seccomp_mode(&current->seccomp) != SECCOMP_MODE_DISABLED ||
 	    READ_ONCE(current->ptrace) || READ_ONCE(current_thread_info()->syscall_work))
 		return -EOPNOTSUPP;
-	scoped_guard(read_lock, &tasklist_lock) {
-		if (!list_empty(&current->children))
-			return -EOPNOTSUPP;
+	/* Allow Guest PID 1 performing EMU -> Native takeover (Scenario C) even
+	 * when descendant processes already exist in this PID namespace.
+	 */
+	if (!(streams_out && task_tgid_vnr(current) == 1)) {
+		scoped_guard(read_lock, &tasklist_lock) {
+			if (!list_empty(&current->children))
+				return -EOPNOTSUPP;
+		}
 	}
 	scoped_guard(spinlock_irq, &current->sighand->siglock) {
 		has_pending = !sigisemptyset(&current->pending.signal) ||
@@ -220,7 +225,8 @@ int uk_native_prepare_emulation(struct linux_binprm *bprm)
 		return -EINTR;
 
 	req = n->exec->request;
-	root = sig->native_process_id == n->runtime->family->id;
+	root = (sig->native_process_id == n->runtime->family->id) &&
+	       task_tgid_vnr(current) != 1;
 
 	guard(mutex)(&n->runtime->lock);
 	if (refcount_read(&n->runtime->refs) != 1) {
@@ -231,12 +237,15 @@ int uk_native_prepare_emulation(struct linux_binprm *bprm)
 	if (ret)
 		goto fail;
 	if (!root) {
-		if (!sig->native_child || !sig->autoreap || sig->native_waiter_gen) {
+		bool keep_pid1 = task_tgid_vnr(current) == 1;
+
+		if ((!keep_pid1 && (!sig->native_child || !sig->autoreap)) ||
+		    sig->native_waiter_gen) {
 			ret = -EOPNOTSUPP;
 			goto fail;
 		}
-		/* Pre-publish waiter TGID + family so a vfork parent waking on
-		 * Host waiter exec can immediately forward signals to Guest.
+		/* Pre-publish waiter TGID + pidns so a vfork parent or
+		 * same-pidns sibling can immediately forward signals to Guest.
 		 */
 		scoped_guard(spinlock_irqsave, &native_lock) {
 			if (!n->task || n->waiter.tgid) {
@@ -245,6 +254,7 @@ int uk_native_prepare_emulation(struct linux_binprm *bprm)
 			}
 			n->waiter.tgid = get_pid(task_tgid(current));
 			n->waiter.family = n->runtime->family->id;
+			n->waiter.pidns_inum = task_active_pid_ns(current)->ns.ns_id;
 		}
 	}
 
@@ -262,6 +272,8 @@ int uk_native_prepare_emulation(struct linux_binprm *bprm)
 			if (req->type == UKN_EMU_WAIT && req->id && !req->result) {
 				scoped_guard(spinlock_irqsave, &native_lock) {
 					n->waiter.id = req->id;
+					n->waiter.call_id = req->call_id;
+					n->waiter.nr = req->nr;
 					sig->native_waiter_slot = n->slot;
 					sig->native_waiter_gen = n->generation;
 				}
@@ -347,7 +359,8 @@ static long native_waiter_kill(struct native_task *sender, struct ukn_request *r
 	scoped_guard(spinlock_irqsave, &native_lock) {
 		n = xa_load(&native_tasks, target_slot);
 		if (n && n->generation == (u32)target_gen && n->task == (u64)req->result &&
-		    n->waiter.tgid && n->waiter.family == sender->runtime->family->id)
+		    n->waiter.tgid &&
+		    n->waiter.pidns_inum == task_active_pid_ns(current)->ns.ns_id)
 			pid = get_pid(n->waiter.tgid);
 	}
 	if (!pid)

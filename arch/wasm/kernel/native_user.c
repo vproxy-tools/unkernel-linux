@@ -30,6 +30,7 @@
 #include <linux/refcount.h>
 #include <linux/sched/xacct.h>
 #include <linux/sched/signal.h>
+#include <linux/pid_namespace.h>
 #include <linux/sched/task.h>
 #include <linux/security.h>
 #include <linux/seq_file.h>
@@ -137,7 +138,8 @@ static struct native_runtime *native_runtime_alloc(struct native_family *family)
  */
 struct native_waiter {
 	struct pid *tgid;
-	u64 family, id;
+	u64 family, id, call_id, pidns_inum;
+	u32 nr;
 };
 
 struct native_reexec {
@@ -226,8 +228,9 @@ void __init uk_native_reserve_pool(unsigned int cpus)
 	BUILD_BUG_ON(offsetof(struct ukn_slot, data) != PAGE_SIZE);
 	BUILD_BUG_ON(sizeof(struct ukn_request) != 56);
 	BUILD_BUG_ON(sizeof(struct ukn_response) != 40);
-	BUILD_BUG_ON(sizeof(struct ukn_exec) != 64);
+	BUILD_BUG_ON(sizeof(struct ukn_exec) != 72);
 	BUILD_BUG_ON(sizeof(struct ukn_exec_input) != 40);
+	BUILD_BUG_ON(sizeof(struct ukn_signal) != 24);
 	if (!cpus || cpus > UKN_MAX_CPUS)
 		panic("Invalid native window count");
 	limit = uk_native_host(UK_YIELD_NATIVE_CONFIG, UKN_VERSION, UKN_SLOT_SIZE, cpus);
@@ -235,6 +238,12 @@ void __init uk_native_reserve_pool(unsigned int cpus)
 		panic("Invalid native session configuration: %ld", limit);
 	task_limit = limit;
 	window_count = cpus;
+	{
+		long host_pid_max = uk_native_host(UK_YIELD_NATIVE_PID_MAX, 0, 0, 0);
+
+		if (host_pid_max >= 32768 && host_pid_max < init_pid_ns.pid_max)
+			init_pid_ns.pid_max = (int)host_pid_max;
+	}
 }
 
 bool uk_native_proxy_enabled(void)
@@ -412,7 +421,12 @@ static int native_kill_pid(struct pid *pid, int sig, enum pid_type type,
 			continue;
 		}
 
-		ret = uk_native_host(UK_YIELD_NATIVE_SIGNAL, proc_id, sig, 0);
+		{
+			pid_t sender_pid = task_tgid_nr_ns(current, ns_of_pid(pid));
+
+			ret = uk_native_host(UK_YIELD_NATIVE_SIGNAL, proc_id,
+					     (u64)(u32)sig | ((u64)(u32)sender_pid << 32), 0);
+		}
 		scoped_guard(spinlock_irqsave, &native_lock) {
 			if (!ret && sig == SIGKILL)
 				sig_st->native_host_killed = true;
@@ -825,6 +839,9 @@ static struct native_decoded native_decode(u32 raw_nr)
 	case __NR_execve:
 	case __NR_execveat:
 	case __NR_kill:
+	case __NR_getppid:
+	case __NR_getpgid:
+	case __NR_getsid:
 	case __NR_clone:
 	case __NR_clone3:
 	case __NR_uname:
@@ -933,6 +950,9 @@ static struct native_decoded native_decode(u32 raw_nr)
 	case 104: return (struct native_decoded){ __NR_getgid, NATIVE_CAT_CORE };
 	case 107: return (struct native_decoded){ __NR_geteuid, NATIVE_CAT_CORE };
 	case 108: return (struct native_decoded){ __NR_getegid, NATIVE_CAT_CORE };
+	case 110: return (struct native_decoded){ __NR_getppid, NATIVE_CAT_CORE };
+	case 121: return (struct native_decoded){ __NR_getpgid, NATIVE_CAT_CORE };
+	case 124: return (struct native_decoded){ __NR_getsid, NATIVE_CAT_CORE };
 	case 116: return (struct native_decoded){ __NR_setgroups, NATIVE_CAT_CORE };
 	case 117: return (struct native_decoded){ __NR_setresuid, NATIVE_CAT_CORE };
 	case 119: return (struct native_decoded){ __NR_setresgid, NATIVE_CAT_CORE };
@@ -1461,6 +1481,10 @@ static int native_validate(struct linux_binprm *bprm)
 }
 
 static long native_stage_exec(struct native_task *n, struct ukn_exec *exec);
+static int native_wait_request(struct native_task *n, struct ukn_request *req, bool continuing);
+static long native_continue(struct native_task *n, struct ukn_request *req, u32 action, u32 arg);
+static long native_reply(struct native_task *n, const struct ukn_request *req,
+			 struct ukn_response *resp, bool push_meta, bool push_data);
 static int native_check_cross_state(struct files_struct *files, u32 *streams_out);
 
 /* Reject Native -> EMU transitions that would kill siblings in de_thread()
@@ -1539,6 +1563,115 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
 		goto commit;
 	}
 
+	/* EMU -> Native round-trip on a process that already owns a Host emu_waiter
+	 * at its exact Host PID (e.g. Native child -> EMU -> Native, or PID 1):
+	 * reuse the existing Host waiter in-place via UKN_EXEC_REPLACE so we never
+	 * collide on set_tid and preserve Host parent-child waitpid() semantics.
+	 */
+	if (READ_ONCE(current->signal->native_waiter_gen)) {
+		struct signal_struct *sig = current->signal;
+		struct ukn_request event, req;
+		struct ukn_response resp;
+		struct pid *saved_tgid = NULL;
+		u64 waiter_id = 0, waiter_call_id = 0;
+		u32 waiter_nr = 0;
+
+		n = NULL;
+		scoped_guard(spinlock_irqsave, &native_lock) {
+			if (sig->native_waiter_gen) {
+				struct native_task *w = xa_load(&native_tasks, sig->native_waiter_slot);
+
+				if (w && w->generation == sig->native_waiter_gen &&
+				    w->waiter.id && !w->owner && w->task) {
+					n = w;
+					n->owner = current;
+					waiter_id = w->waiter.id;
+					waiter_call_id = w->waiter.call_id;
+					waiter_nr = w->waiter.nr;
+					n->request.id = waiter_id;
+					n->call_id = waiter_call_id;
+					n->in_call = true;
+				}
+			}
+		}
+		if (n) {
+			if (!native_signal_pause(sig, n)) {
+				rc = -EINTR;
+				goto waiter_fail;
+			}
+			rc = native_check_cross_state(current->files, &streams);
+			if (rc)
+				goto waiter_fail_sig;
+			n->runtime = native_runtime_alloc(NULL);
+			if (!n->runtime) {
+				rc = -ENOMEM;
+				goto waiter_fail_sig;
+			}
+			exec.slot = n->slot;
+			exec.generation = n->generation;
+			exec.kind = UKN_EXEC_REPLACE;
+			exec.replace.task = n->task;
+			exec.replace.id = waiter_id;
+			exec.replace.arch = NATIVE_APP_ARCH;
+			exec.replace.nr = waiter_nr;
+			scoped_guard(spinlock_irqsave, &native_lock)
+				n->stage_id = waiter_id;
+			rc = uk_native_host(UK_YIELD_NATIVE_EXEC,
+					    uk_ptr_to_gpa(&exec, sizeof(exec)),
+					    sizeof(exec), 0);
+			if (!rc)
+				rc = native_wait_request(n, &event, true);
+			scoped_guard(spinlock_irqsave, &native_lock)
+				n->stage_id = 0;
+			if (rc || event.type != UKN_STAGED || event.result) {
+				rc = rc ?: (event.type == UKN_STAGED ? event.result : -EPROTO);
+				goto waiter_fail_rt;
+			}
+			req = (struct ukn_request){
+				.id = waiter_id, .task = n->task, .call_id = waiter_call_id,
+				.slot = n->slot, .generation = n->generation, .nr = waiter_nr,
+			};
+			rc = native_continue(n, &req, UKN_CONTINUE_REPORT, streams);
+			if (rc || req.result) {
+				rc = rc ?: (req.result < 0 ? req.result : -EPROTO);
+				goto waiter_fail_rt;
+			}
+			resp = (struct ukn_response){
+				.id = req.id, .result = 0, .action = UKN_RETURN, .slot = n->slot,
+			};
+			(void)native_reply(n, &req, &resp, false, false);
+			scoped_guard(spinlock_irqsave, &native_lock) {
+				u64 saved_family = n->waiter.family;
+
+				saved_tgid = n->waiter.tgid;
+				n->waiter = (struct native_waiter){};
+				sig->native_waiter_slot = 0;
+				sig->native_waiter_gen = 0;
+				n->in_call = false;
+				n->active = true;
+				sig->native_threads = 1;
+				sig->native_process_id = n->task;
+				n->runtime->family->id = saved_family ?: n->task;
+			}
+			put_pid(saved_tgid);
+			bprm->point_of_no_return = true;
+			goto commit;
+
+waiter_fail_rt:
+			native_runtime_put(n->runtime);
+			n->runtime = NULL;
+waiter_fail_sig:
+			native_signal_ready(sig);
+waiter_fail:
+			scoped_guard(spinlock_irqsave, &native_lock) {
+				n->owner = NULL;
+				n->in_call = false;
+				n->stage_id = 0;
+			}
+			return rc < 0 ? rc : -EIO;
+		}
+	}
+
 	n = native_claim(NULL);
 	if (IS_ERR(n))
 		return PTR_ERR(n);
@@ -1558,6 +1691,8 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
 	exec.generation = n->generation;
 	exec.kind = UKN_EXEC_LAUNCH;
 	exec.launch.streams = streams;
+	exec.launch.target_pid = task_tgid_vnr(current);
+	exec.launch.guest_pidns_id = task_active_pid_ns(current)->ns.ns_id;
 	native_exec_signals(&exec);
 	rc = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&exec, sizeof(exec)),
 			    sizeof(exec), 0);
@@ -1931,11 +2066,12 @@ static void native_send(struct native_task *n, const struct ukn_request *req,
  * (COPIED for an address), task exit or session failure. The caller
  * resolves the reservation and unlocks before calling native_check_exit().
  */
-static long native_continue_gen(struct native_task *n, struct ukn_request *req,
-				u32 action, u32 arg, u32 generation)
+static long native_continue_gen_res(struct native_task *n, struct ukn_request *req,
+				    u32 action, u32 arg, u32 generation, s64 result)
 {
 	struct ukn_response resp = {
-		.id = req->id, .action = action, .arg = arg, .generation = generation,
+		.id = req->id, .result = result, .action = action,
+		.arg = arg, .generation = generation,
 	};
 	u32 expected = action == UKN_COPY_ADDR ? UKN_COPIED : UKN_HOST_RESULT;
 	u32 nr = req->nr;
@@ -1960,7 +2096,7 @@ static long native_continue_gen(struct native_task *n, struct ukn_request *req,
 
 static long native_continue(struct native_task *n, struct ukn_request *req, u32 action, u32 arg)
 {
-	return native_continue_gen(n, req, action, arg, 0);
+	return native_continue_gen_res(n, req, action, arg, 0, 0);
 }
 
 /* A native parent waits for its host child. On adoption by a different
@@ -2045,7 +2181,7 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
 		n->created_tid = 0;
 	}
 
-	ret = native_continue_gen(n, req, UKN_CONTINUE_REPORT, child->slot, child->generation);
+	ret = native_continue_gen_res(n, req, UKN_CONTINUE_REPORT, child->slot, child->generation, task_pid_vnr(p));
 	if (n->fork_locked) {
 		n->fork_locked = false;
 		mutex_unlock(&n->runtime->lock);
@@ -3024,8 +3160,18 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		return -ENOSYS;
 	}
 
-	if (nr == __NR_kill)
-		return native_waiter_kill(n, req, slot);
+	if (nr == __NR_kill) {
+		if (req->result > 0)
+			return native_waiter_kill(n, req, slot);
+		return native_syscall6(n, __NR_kill,
+				       (pid_t)READ_ONCE(slot->args[0]),
+				       (int)READ_ONCE(slot->args[1]), 0, 0, 0, 0);
+	}
+	if (nr == __NR_getppid)
+		return native_syscall6(n, __NR_getppid, 0, 0, 0, 0, 0, 0);
+	if (nr == __NR_getpgid || nr == __NR_getsid)
+		return native_syscall6(n, nr, (pid_t)READ_ONCE(slot->args[0]),
+				       0, 0, 0, 0, 0);
 	if (nr == __NR_clone || nr == __NR_clone3)
 		return native_clone(n, req);
 	if (nr == __NR_execve || nr == __NR_execveat)
