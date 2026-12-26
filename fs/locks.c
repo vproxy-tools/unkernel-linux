@@ -2303,7 +2303,8 @@ SYSCALL_DEFINE2(flock, unsigned int, fd, unsigned int, cmd)
 	CLASS(fd, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
-	if (kwfile_is_host(fd_file(f)))
+	/* Only regular native opens have a shared kwfile inode. */
+	if (kwfile_is_host(fd_file(f)) && inode_unhashed(file_inode(fd_file(f))))
 		return -EOPNOTSUPP;
 
 	if (type != F_UNLCK && !(fd_file(f)->f_mode & (FMODE_READ | FMODE_WRITE)))

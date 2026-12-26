@@ -2671,9 +2671,16 @@ joined:
 	 * inside kwfilefs, fold its relative path back onto sb->s_root.
 	 */
 	if (nd->path.dentry != nd->path.mnt->mnt_sb->s_root) {
-		char *joined = kmalloc(PATH_MAX, GFP_KERNEL);
+		char *joined;
 		int plen;
 
+		/* A proc magic link can jump directly to a disconnected
+		 * kwfile description. Keep its pinned inode for the VFS
+		 * instead of interpreting its label as a stub path.
+		 */
+		if (IS_ROOT(nd->path.dentry))
+			return 0;
+		joined = kmalloc(PATH_MAX, GFP_KERNEL);
 		if (!joined)
 			return -ENOMEM;
 		plen = kwfile_stub_relpath(nd->path.dentry, joined, PATH_MAX);
