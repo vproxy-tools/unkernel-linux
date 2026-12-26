@@ -20,6 +20,9 @@
 #include <linux/export.h>
 #include <linux/kref.h>
 #include <linux/eventfd.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/idr.h>
@@ -375,6 +378,42 @@ struct eventfd_ctx *eventfd_ctx_fileget(struct file *file)
 	return ctx;
 }
 EXPORT_SYMBOL_GPL(eventfd_ctx_fileget);
+
+#ifdef CONFIG_KW_NATIVE
+/* The native host and guest have already reserved the same number. */
+struct file *uk_native_eventfd_file(unsigned int count, int flags)
+{
+	struct eventfd_ctx *ctx;
+	struct file *file;
+	int file_flags;
+
+	BUILD_BUG_ON(EFD_CLOEXEC != O_CLOEXEC);
+	BUILD_BUG_ON(EFD_NONBLOCK != O_NONBLOCK);
+	BUILD_BUG_ON(EFD_SEMAPHORE != (1 << 0));
+
+	if (flags & ~EFD_FLAGS_SET)
+		return ERR_PTR(-EINVAL);
+
+	ctx = kmalloc_obj(*ctx);
+	if (!ctx)
+		return ERR_PTR(-ENOMEM);
+
+	kref_init(&ctx->kref);
+	init_waitqueue_head(&ctx->wqh);
+	ctx->count = count;
+	ctx->flags = flags;
+
+	file_flags = (flags & EFD_SHARED_FCNTL_FLAGS) | O_RDWR;
+	file = anon_inode_getfile_fmode("[eventfd]", &eventfd_fops, ctx,
+					file_flags, FMODE_NOWAIT);
+	if (IS_ERR(file)) {
+		kfree(ctx);
+		return file;
+	}
+	ctx->id = ida_alloc(&eventfd_ida, GFP_KERNEL);
+	return file;
+}
+#endif
 
 static int do_eventfd(unsigned int count, int flags)
 {

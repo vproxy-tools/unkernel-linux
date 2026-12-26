@@ -17,6 +17,8 @@ s64 uk_host_file(struct uk_host_file_req *req);
 
 struct file;
 void uk_native_install_fd(unsigned int fd, struct file *file);
+struct file *uk_native_epoll_file(int flags);
+struct file *uk_native_eventfd_file(unsigned int count, int flags);
 struct open_how;
 bool uk_native_proxy_enabled(void);
 void uk_native_exit(void);

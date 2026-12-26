@@ -32,6 +32,9 @@
 #include <linux/uaccess.h>
 #include <asm/io.h>
 #include <asm/mman.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include <linux/atomic.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
@@ -2488,6 +2491,33 @@ static void clear_tfile_check_list(struct ep_ctl_ctx *ctx)
 	rcu_read_unlock();
 }
 
+static struct file *ep_create_file(struct eventpoll *ep, int flags)
+{
+	struct file *file = anon_inode_getfile("[eventpoll]", &eventpoll_fops, ep,
+					       O_RDWR | (flags & O_CLOEXEC));
+
+	if (!IS_ERR(file))
+		ep->file = file;
+	return file;
+}
+
+#ifdef CONFIG_KW_NATIVE
+/* The native host and guest have already reserved the same number. */
+struct file *uk_native_epoll_file(int flags)
+{
+	struct eventpoll *ep;
+	struct file *file;
+	int err = ep_alloc(&ep);
+
+	if (err)
+		return ERR_PTR(err);
+	file = ep_create_file(ep, flags);
+	if (IS_ERR(file))
+		ep_clear_and_put(ep);
+	return file;
+}
+#endif
+
 /*
  * Open an eventpoll file descriptor.
  */
@@ -2511,14 +2541,11 @@ static int do_epoll_create(int flags)
 	 * Creates all the items needed to setup an eventpoll file. That is,
 	 * a file structure and a free file descriptor.
 	 */
-	FD_PREPARE(fdf, O_RDWR | (flags & O_CLOEXEC),
-		   anon_inode_getfile("[eventpoll]", &eventpoll_fops, ep,
-				      O_RDWR | (flags & O_CLOEXEC)));
+	FD_PREPARE(fdf, O_RDWR | (flags & O_CLOEXEC), ep_create_file(ep, flags));
 	if (fdf.err) {
 		ep_clear_and_put(ep);
 		return fdf.err;
 	}
-	ep->file = fd_prepare_file(fdf);
 	return fd_publish(fdf);
 }
 
