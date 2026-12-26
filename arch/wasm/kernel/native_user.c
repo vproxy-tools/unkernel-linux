@@ -145,6 +145,8 @@ struct native_reexec {
  * One binding per native thread. The two sides can exit in
  * either order. RPC data belongs to the active call, never the binding.
  */
+static int __init native_relay_init(void);
+
 struct native_task {
 	u32 slot, generation;
 	struct ukn_slot *frame;
@@ -1030,6 +1032,7 @@ static int native_deliver_inner(const struct ukn_request *req, bool *delivered)
 	} else if (n->owner) {
 		switch (req->type) {
 		case UKN_SYSCALL:
+		case UKN_RESOLVE_EXEC:
 			if (!req->id || req->id != req->call_id || req->id <= n->request.id)
 				return 0;
 			n->call_id = req->call_id;
@@ -1110,6 +1113,7 @@ static bool native_is_fast_event(const struct ukn_request *req)
 	case UKN_FAULT:
 	case UKN_EMU_WAIT:
 	case UKN_STAGED:
+	case UKN_RESOLVE_EXEC:
 	case UKN_EXEC:
 	case UKN_LAUNCH_FAILED:
 		return true;
@@ -1571,6 +1575,11 @@ static int __init native_user_init(void)
 		goto remove_stats;
 	if (!proc_create_single("kw_native_maps", 0444, NULL, native_maps_show))
 		goto remove_transport;
+	ret = native_relay_init();
+	if (ret) {
+		remove_proc_entry("kw_native_maps", NULL);
+		goto remove_transport;
+	}
 	return 0;
 remove_transport:
 	remove_proc_entry("kw_native_transport", NULL);
@@ -2152,6 +2161,11 @@ static long native_fstat(struct native_task *n, struct ukn_response *resp,
 /* These queries use identical Linux UAPI layouts on both ABIs. Only
  * fixed-size ifreq commands without nested pointers may take input.
  */
+static long native_relay_ioctl(struct native_task *n, struct ukn_request *req,
+			       struct ukn_response *resp, struct ukn_slot *slot,
+			       unsigned int fd, u32 cmd);
+static bool relay_is_ukn_ioctl(u32 cmd);
+
 static long native_ioctl(struct native_task *n, struct ukn_request *req,
 			 struct ukn_response *resp, struct ukn_slot *slot, unsigned int fd)
 {
@@ -2159,6 +2173,8 @@ static long native_ioctl(struct native_task *n, struct ukn_request *req,
 	unsigned int len;
 	long ret;
 
+	if (relay_is_ukn_ioctl(cmd))
+		return native_relay_ioctl(n, req, resp, slot, fd, cmd);
 	BUILD_BUG_ON(sizeof(struct termios) != 36);
 	BUILD_BUG_ON(sizeof(struct termios2) != 44);
 	BUILD_BUG_ON(sizeof(struct winsize) != 8);
@@ -2593,6 +2609,8 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 #include "native_socket.h"
 #endif
 
+#include "native_relay.h"
+
 static long native_call(struct native_task *n, struct ukn_request *req,
 			struct ukn_response *resp, bool *push_meta)
 {
@@ -2737,6 +2755,19 @@ void uk_native_user_loop(struct pt_regs *regs)
 		bool push_meta = false;
 
 		native_recv(n, &req);
+		if (req.type == UKN_RESOLVE_EXEC) {
+			native_resolve_exec(n, &req);
+			if (task_work_pending(current))
+				task_work_run();
+			scoped_guard(spinlock_irqsave, &native_lock) {
+				n->in_call = false;
+				if (n->cancelled) {
+					WRITE_ONCE(n->cancelled, false);
+					clear_notify_signal();
+				}
+			}
+			continue;
+		}
 		if (req.type != UKN_SYSCALL)
 			do_exit(125 << 8);
 		resp.result = native_call(n, &req, &resp, &push_meta);

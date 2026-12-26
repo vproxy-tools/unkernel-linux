@@ -1554,6 +1554,25 @@ static struct file *kwfile_exec_fd(struct file *source)
 	return file;
 }
 
+int kwfile_resolve_exec(struct file *source, u64 *token)
+{
+	struct file *exec_file;
+	int rc;
+
+	if (!source || source->f_op != &kwfile_ops)
+		return -EOPNOTSUPP;
+	if (!((struct kwfile *)source->private_data)->native_exec)
+		return -EOPNOTSUPP;
+	exec_file = kwfile_exec_fd(source);
+	if (IS_ERR(exec_file))
+		return PTR_ERR(exec_file);
+	rc = kwfile_exec_check(exec_file);
+	if (!rc)
+		*token = kwfile_native_token(exec_file);
+	fput(exec_file);
+	return rc;
+}
+
 struct file *kwfile_openat(int dfd, struct filename *name, const struct open_flags *op,
 			   const struct open_how *how, bool exec)
 {
