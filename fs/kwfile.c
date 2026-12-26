@@ -205,7 +205,8 @@ unpublish:
 
 struct kwfile {
 	struct path root;
-	bool writer, at_root, read_only, typed_links;
+	bool writer, at_root, read_only, typed_links, native_exec;
+	struct file *source;	/* execveat(AT_EMPTY_PATH) borrows its token */
 	u64 token;
 	struct kwfile_wait *close;
 	struct kwfile_wait *batch;
@@ -226,6 +227,13 @@ bool kwfile_is_host(struct file *file)
 static u64 kwfile_token(struct file *file)
 {
 	return ((struct kwfile *)file->private_data)->token;
+}
+
+u64 kwfile_native_token(struct file *file)
+{
+	struct kwfile *kf = file->private_data;
+
+	return file->f_op == &kwfile_ops && kf->native_exec ? kf->token : 0;
 }
 
 static struct file_system_type kwfilefs;
@@ -337,12 +345,15 @@ static int kwfile_release(struct inode *inode, struct file *file)
 	};
 
 	kwfile_discard_batch(kf);
-	if (kf->token) {
+	if (kf->source) {
+		fput(kf->source);
+	} else if (kf->token) {
 		if ((current->flags & (PF_EXITING | PF_KTHREAD)) || fatal_signal_pending(current))
 			kf->close->async_close = true;
 		kwfile_submit(&req, kf->close);
 	}
-	kwfile_put(kf->close);
+	if (kf->close)
+		kwfile_put(kf->close);
 	if (kf->writer)
 		mnt_drop_write(kf->root.mnt);
 	if (kf->root.mnt)
@@ -635,7 +646,7 @@ int kwfile_readlink(struct filename *name, char __user *buf, int size)
 	};
 	ssize_t rc;
 
-	/* We never open a symlink itself (O_PATH is unsupported). */
+	/* We never open a symlink itself (O_PATH | O_NOFOLLOW is unsupported). */
 	if (!name->name[0])
 		return -ENOENT;
 	kwfile_target(req.target, name, NULL);
@@ -1063,6 +1074,7 @@ static struct file *kwfile_acquire(struct uk_host_file_req *req, int flags,
 	kf->at_root = reply.flags & UK_FILE_AT_ROOT;
 	kf->read_only = reply.flags & UK_FILE_READ_ONLY;
 	kf->typed_links = reply.flags & UK_FILE_TYPED_LINK;
+	kf->native_exec = reply.flags & UK_FILE_NATIVE_EXEC;
 	if (rc || !kf->token ||
 	    ((flags & O_DIRECTORY) && !(reply.flags & UK_FILE_DIRECTORY))) {
 		rc = -EIO;
@@ -1346,8 +1358,11 @@ static struct file *kwfile_open(struct filename *name, const struct open_how *ho
 	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_OPEN };
 	int flags = how->flags;
 
+	if ((flags & O_PATH) && (!uk_native_proxy_enabled() ||
+				 ((flags & O_NOFOLLOW) && !(flags & O_DIRECTORY))))
+		return ERR_PTR(-EOPNOTSUPP);
 	if (how->resolve || how->flags & ~(u64)(O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
-	    O_LARGEFILE | O_NOCTTY | O_NONBLOCK | O_APPEND | O_EXCL | O_SYNC |
+	    O_LARGEFILE | O_PATH | O_NOCTTY | O_NONBLOCK | O_APPEND | O_EXCL | O_SYNC |
 	    O_ACCMODE | O_TRUNC | O_CREAT))
 		return ERR_PTR(-EOPNOTSUPP);
 	if ((flags & O_ACCMODE) == O_ACCMODE)
@@ -1400,6 +1415,12 @@ static struct file *kwfile_open(struct filename *name, const struct open_how *ho
 	kf = file->private_data;
 	kf->root = name->kw_root;
 	path_get(&kf->root);
+	/*
+	 * Keep a readable host handle for a later exec. fdget() excludes
+	 * FMODE_PATH, but __fput() still calls the regular release method.
+	 */
+	if (flags & O_PATH)
+		file->f_mode |= FMODE_PATH;
 	kf->writer = flags & (O_WRONLY | O_RDWR);
 	if (writer && !kf->writer)
 		mnt_drop_write(kf->root.mnt);
@@ -1503,14 +1524,50 @@ static int kwfile_exec_check(struct file *file)
 	return inode_permission(&nop_mnt_idmap, inode, MAY_EXEC);
 }
 
+/*
+ * Run the permission checks and ELF reads on a new file description. Never
+ * change the caller's flags, position or inode, or resolve the path again.
+ */
+static struct file *kwfile_exec_fd(struct file *source)
+{
+	struct kwfile *orig = source->private_data;
+	struct kwfile *kf;
+	struct file *file;
+
+	if (source->f_op != &kwfile_ops || path_noexec(&source->f_path))
+		return ERR_PTR(-EACCES);
+	if (orig->writer)
+		return ERR_PTR(-ETXTBSY);
+	kf = kzalloc_obj(*kf);
+	if (!kf)
+		return ERR_PTR(-ENOMEM);
+	file = kwfile_description(kf, source->f_path.mnt, O_RDONLY | O_LARGEFILE, NULL);
+	if (IS_ERR(file)) {
+		kfree(kf);
+		return file;
+	}
+	kf->source = get_file(source);
+	kf->token = orig->token;
+	kf->root = orig->root;
+	path_get(&kf->root);
+	kf->native_exec = orig->native_exec;
+	return file;
+}
+
 struct file *kwfile_openat(int dfd, struct filename *name, const struct open_flags *op,
 			   const struct open_how *how, bool exec)
 {
 	struct file *file;
 	int rc = kwfile_route(dfd, name, how->resolve & RESOLVE_IN_ROOT);
 
-	if (rc)
-		return ERR_PTR(rc < 0 ? rc : -EOPNOTSUPP);
+	if (rc) {
+		if (rc < 0 || !exec || !uk_native_proxy_enabled())
+			return ERR_PTR(rc < 0 ? rc : -EOPNOTSUPP);
+		file = kwfile_exec_fd(name->kw_dir);
+		if (IS_ERR(file))
+			return file;
+		goto check_exec;
+	}
 	for (;;) {
 		char *label __free(kfree) = NULL;
 
@@ -1533,6 +1590,7 @@ struct file *kwfile_openat(int dfd, struct filename *name, const struct open_fla
 		if (!kwfile_retry(name, PTR_ERR(file)))
 			return file;
 	}
+check_exec:
 	if (exec) {
 		rc = kwfile_exec_check(file);
 		if (rc) {

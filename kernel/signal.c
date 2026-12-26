@@ -59,6 +59,10 @@
 #include <asm/cacheflush.h>
 #include <asm/syscall.h>	/* for syscall_get_* */
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
+
 #include "time/posix-timers.h"
 
 /*
@@ -837,6 +841,16 @@ static int check_kill_permission(int sig, struct kernel_siginfo *info,
 
 	return security_task_kill(t, info, sig, NULL);
 }
+
+#ifdef CONFIG_KW_NATIVE
+/* Preserve the original userspace signal metadata for security hooks.
+ * Caller holds rcu_read_lock().
+ */
+int uk_native_kill_permission(struct task_struct *target, int sig, struct kernel_siginfo *info)
+{
+	return check_kill_permission(sig, info, target);
+}
+#endif
 
 /**
  * ptrace_trap_notify - schedule trap to notify ptracer
@@ -4031,6 +4045,11 @@ static bool si_code_reserved_to_kernel(int si_code)
  */
 SYSCALL_DEFINE2(kill, pid_t, pid, int, sig)
 {
+#ifdef CONFIG_KW_NATIVE
+	/* Keep kernel-generated signals local. */
+	if (uk_native_proxy_enabled())
+		return uk_native_kill(pid, sig);
+#endif
 	return kill_something_info(sig, SEND_SIG_NOINFO, pid);
 }
 
@@ -4121,6 +4140,13 @@ static int do_pidfd_send_signal(struct pid *pid, int sig, enum pid_type type,
 		prepare_kill_siginfo(sig, &kinfo, type);
 	}
 
+#ifdef CONFIG_KW_NATIVE
+	/* The caller pins this PID through the pidfd or an explicit reference.
+	 * Keep its identity and the scope selected above across an exec.
+	 */
+	if (uk_native_proxy_enabled())
+		return uk_native_pidfd_send_signal(pid, type, &kinfo, !!info);
+#endif
 	if (type == PIDTYPE_PGID)
 		return kill_pgrp_info(sig, &kinfo, pid);
 

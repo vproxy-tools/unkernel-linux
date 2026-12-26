@@ -101,6 +101,29 @@ struct native_runtime {
 	struct native_family *family;
 };
 
+static struct native_runtime *native_runtime_alloc(struct native_family *family)
+{
+	struct native_runtime *rt = kzalloc_obj(*rt);
+
+	if (rt) {
+		refcount_set(&rt->refs, 1);
+		mutex_init(&rt->lock);
+		if (family) {
+			refcount_inc(&family->refs);
+		} else {
+			family = kzalloc_obj(*family);
+			if (!family) {
+				kfree(rt);
+				return NULL;
+			}
+			refcount_set(&family->refs, 1);
+			INIT_LIST_HEAD(&family->maps);
+		}
+		rt->family = family;
+	}
+	return rt;
+}
+
 /* A host child waiting for a guest thread group has no syscall owner.
  * The pinned TGID, unlike a thread or an mm, survives subsequent execs.
  */
@@ -144,6 +167,7 @@ static DEFINE_XARRAY_FLAGS(native_tasks, XA_FLAGS_ALLOC);
 static unsigned int task_limit __ro_after_init;
 static unsigned int window_count __ro_after_init;
 static unsigned int binding_count;
+static u32 last_generation;
 static DEFINE_SPINLOCK(native_lock);
 static bool offline;
 
@@ -197,6 +221,41 @@ static void native_retire_locked(struct native_task *n)
 	kfree(n);
 }
 
+static struct native_task *native_claim(struct native_task *creator)
+{
+	struct native_task *n __free(kfree) = NULL;
+	int ret;
+
+	/* Exhaustion is EAGAIN even under memory pressure. Recheck under
+	 * the index lock before publishing this reservation.
+	 */
+	if (READ_ONCE(binding_count) >= task_limit)
+		return ERR_PTR(-EAGAIN);
+	n = kzalloc_obj(*n);
+	if (!n)
+		return ERR_PTR(-ENOMEM);
+	init_waitqueue_head(&n->wait);
+	n->owner = current;
+	n->creator = creator;
+	n->exit_status = -1;
+	n->start_error = creator ? 0 : 1; /* 1 = launch in progress */
+
+	guard(spinlock_irqsave)(&native_lock);
+	if (offline)
+		return ERR_PTR(-EIO);
+	if (binding_count >= task_limit || last_generation == U32_MAX)
+		return ERR_PTR(-EAGAIN);
+	/* No new child may appear after an image transition starts. */
+	if (creator && current->signal->native_changing)
+		return ERR_PTR(-EAGAIN);
+	ret = xa_alloc(&native_tasks, &n->slot, n, XA_LIMIT(0, task_limit - 1), GFP_ATOMIC);
+	if (ret)
+		return ERR_PTR(ret == -EBUSY ? -EAGAIN : ret);
+	n->generation = ++last_generation;
+	WRITE_ONCE(binding_count, binding_count + 1);
+	return no_free_ptr(n);
+}
+
 static struct native_task *native_current(void)
 {
 	return current->thread.native;
@@ -209,6 +268,269 @@ static void native_signal_ready_locked(struct signal_struct *sig)
 	/* A new owner may already be switching by the time a sender wakes. */
 	WRITE_ONCE(sig->native_signal_epoch, sig->native_signal_epoch + 1);
 	wake_up_all(&sig->native_signal_wait);
+}
+
+static void native_signal_ready(struct signal_struct *sig)
+{
+	guard(spinlock_irqsave)(&native_lock);
+	native_signal_ready_locked(sig);
+}
+
+/* Signals must not follow a host task across an exec mode change. Drain
+ * sends to the old image before requesting the switch, then let waiting
+ * callers resolve the pinned guest PID again on commit or rollback.
+ */
+static bool native_signal_pause(struct signal_struct *sig, struct native_task *n)
+{
+	struct native_task *peer;
+	unsigned long index;
+
+	scoped_guard(spinlock_irqsave, &native_lock) {
+		/* Pair with native_claim(). Reject if a child clone is in flight. */
+		xa_for_each(&native_tasks, index, peer)
+			if (peer->creator && peer->creator->owner &&
+			    same_thread_group(peer->creator->owner, current))
+				return false;
+		WRITE_ONCE(sig->native_changing, true);
+	}
+	wait_event(sig->native_signal_wait, !READ_ONCE(sig->native_signallers));
+	guard(spinlock_irqsave)(&native_lock);
+	if (sig->native_host_killed || (n && n->exit_status >= 0)) {
+		native_signal_ready_locked(sig);
+		return false;
+	}
+	return true;
+}
+
+/* Keep the original delivery scope and siginfo if an exec has resumed
+ * emulation while the caller held a reference to this PID.
+ */
+static int native_kill_pid(struct pid *pid, int sig, enum pid_type type,
+			   struct kernel_siginfo *info, bool supplied)
+{
+	bool supported = !supplied && type != PIDTYPE_PID;
+	struct task_struct *p;
+	int ret;
+
+	for (;;) {
+		struct signal_struct *sig_st = NULL;
+		u64 proc_id = 0, epoch = 0;
+
+		rcu_read_lock();
+		p = pid_task(pid, PIDTYPE_PID);
+		if (!p) {
+			ret = -ESRCH;
+			break;
+		}
+		ret = uk_native_kill_permission(p, sig, info);
+		if (ret)
+			break;
+		scoped_guard(spinlock_irqsave, &native_lock) {
+			sig_st = p->signal;
+			if (sig_st->native_changing) {
+				epoch = sig_st->native_signal_epoch;
+				get_task_struct(p);
+			} else if (sig_st->native_process_id) {
+				if (!supported) {
+					ret = -EOPNOTSUPP;
+					sig_st = NULL;
+				} else {
+					proc_id = sig_st->native_process_id;
+					sig_st->native_signallers++;
+					get_task_struct(p);
+				}
+			} else {
+				sig_st = NULL;
+			}
+		}
+		if (ret)
+			break;
+		if (!sig_st) {
+			ret = sig ? do_send_sig_info(sig, info, p, type) : 0;
+			/* A concurrent de_thread can replace a leader. */
+			if (ret != -ESRCH || p == pid_task(pid, PIDTYPE_PID))
+				break;
+			rcu_read_unlock();
+			continue;
+		}
+		rcu_read_unlock();
+		if (!proc_id) {
+			/* A group signal can already be pending on the sender
+			 * itself. Finish the fan-out across an exec in that case.
+			 */
+			int state = TASK_INTERRUPTIBLE;
+
+			if (type == PIDTYPE_PGID && sig && signal_pending(current))
+				state = TASK_UNINTERRUPTIBLE;
+			ret = wait_event_state(sig_st->native_signal_wait,
+					       READ_ONCE(sig_st->native_signal_epoch) != epoch,
+					       state);
+			put_task_struct(p);
+			if (ret)
+				return -EINTR;
+			continue;
+		}
+
+		ret = uk_native_host(UK_YIELD_NATIVE_SIGNAL, proc_id, sig, 0);
+		scoped_guard(spinlock_irqsave, &native_lock) {
+			if (!ret && sig == SIGKILL)
+				sig_st->native_host_killed = true;
+			if (!--sig_st->native_signallers)
+				wake_up_all(&sig_st->native_signal_wait);
+		}
+		put_task_struct(p);
+		return ret;
+	}
+	rcu_read_unlock();
+	return ret;
+}
+
+/* A group can have arbitrarily many emulated recipients. Only native
+ * bindings can require a sleeping handoff, so the deferred list is bounded
+ * by the slot count. Record the original traversal order for errno selection.
+ */
+struct native_recipient {
+	struct pid *tgid;
+	unsigned int order;
+};
+
+struct native_group_signal {
+	struct native_recipient *targets;
+	struct kernel_siginfo *info;
+	enum pid_type type;
+	unsigned int slots, count, last;
+	int result;
+};
+
+static void native_group_result(struct native_group_signal *group, unsigned int order, int err)
+{
+	/* kill(-1) keeps the last non-EPERM result. A process group
+	 * succeeds if any recipient succeeded, else returns the last error.
+	 */
+	if (group->type == PIDTYPE_MAX) {
+		if (err == -EPERM)
+			return;
+	} else if (!err) {
+		group->result = 0;
+		group->last = UINT_MAX;
+		return;
+	}
+	if (order > group->last) {
+		group->last = order;
+		group->result = err;
+	}
+}
+
+static void native_group_member(struct native_group_signal *group, struct task_struct *p,
+				int sig)
+{
+	unsigned int i;
+	int err;
+
+	group->count++;
+	for (i = 0; i < group->slots; i++) {
+		if (group->targets[i].tgid != task_tgid(p))
+			continue;
+		/* One entry per process, even if several slots share this TGID. */
+		get_pid(group->targets[i].tgid);
+		group->targets[i].order = group->count;
+		return;
+	}
+	/* Preserve Linux's ordering against concurrent fork for local tasks. */
+	err = group_send_sig_info(sig, group->info, p, group->type);
+	native_group_result(group, group->count, err);
+}
+
+static int native_kill_group(pid_t pid, struct pid *pgid, int sig,
+			     struct kernel_siginfo *info, bool supplied)
+{
+	struct native_group_signal group = {
+		.info = info,
+		.type = pid == -1 ? PIDTYPE_MAX : PIDTYPE_PGID,
+	};
+	struct native_recipient *targets __free(kvfree) = NULL;
+	struct task_struct *p;
+	struct native_task *n;
+	unsigned long index;
+	unsigned int i, capacity;
+
+	if (pid == INT_MIN)
+		return -ESRCH;
+	/* Grow outside both locks. Only bindings, not all guest processes,
+	 * can need a deferred reference.
+	 */
+	unsigned long irq_flags;
+
+	for (;;) {
+		capacity = READ_ONCE(binding_count);
+		targets = kvcalloc(capacity, sizeof(*targets), GFP_KERNEL);
+		if (!targets)
+			return -ENOMEM;
+		read_lock(&tasklist_lock);
+		spin_lock_irqsave(&native_lock, irq_flags);
+		if (binding_count <= capacity)
+			break;
+		spin_unlock_irqrestore(&native_lock, irq_flags);
+		read_unlock(&tasklist_lock);
+		kvfree(no_free_ptr(targets));
+	}
+	group.targets = targets;
+	xa_for_each(&native_tasks, index, n) {
+		struct signal_struct *sig_st;
+
+		if (!n->owner || n->creator)
+			continue;
+		sig_st = n->owner->signal;
+		if (sig_st->native_changing || sig_st->native_process_id)
+			group.targets[group.slots++].tgid = task_tgid(n->owner);
+	}
+	spin_unlock_irqrestore(&native_lock, irq_flags);
+	if (pid == -1) {
+		for_each_process(p)
+			if (task_pid_vnr(p) > 1 && !same_thread_group(p, current))
+				native_group_member(&group, p, sig);
+	} else {
+		if (!pgid)
+			pgid = pid ? find_vpid(-pid) : task_pgrp(current);
+		do_each_pid_task(pgid, PIDTYPE_PGID, p) {
+			native_group_member(&group, p, sig);
+		} while_each_pid_task(pgid, PIDTYPE_PGID, p);
+	}
+	read_unlock(&tasklist_lock);
+
+	for (i = 0; i < group.slots; i++) {
+		struct pid *target;
+		int err;
+
+		if (!group.targets[i].order)
+			continue;
+		target = group.targets[i].tgid;
+		err = native_kill_pid(target, sig, group.type, info, supplied);
+		put_pid(target);
+		native_group_result(&group, group.targets[i].order, err);
+	}
+	return group.count ? group.result : -ESRCH;
+}
+
+int uk_native_pidfd_send_signal(struct pid *pid, enum pid_type type, struct kernel_siginfo *info,
+				bool supplied)
+{
+	if (type == PIDTYPE_PGID)
+		return native_kill_group(0, pid, info->si_signo, info, supplied);
+	return native_kill_pid(pid, info->si_signo, type, info, supplied);
+}
+
+int uk_native_kill(pid_t pid, int sig)
+{
+	struct pid *target;
+	int ret;
+
+	if (pid <= 0)
+		return native_kill_group(pid, NULL, sig, SEND_SIG_NOINFO, false);
+	target = find_get_pid(pid);
+	ret = native_kill_pid(target, sig, PIDTYPE_TGID, SEND_SIG_NOINFO, false);
+	put_pid(target);
+	return ret;
 }
 
 static void native_detach(struct native_task *n, struct ukn_response *final)
@@ -312,6 +634,48 @@ static void native_finish(struct native_task *n, int status)
 	if (test_tsk_thread_flag(n->owner, TIF_KW_NATIVE))
 		set_notify_signal(n->owner);
 	wake_up_all(&n->wait);
+}
+
+/*
+ * A child may run, exit and even give up its slot before the creator
+ * receives HOST_RESULT. Record the TID on the creator, then let the new
+ * guest task run immediately on its own stack.
+ */
+static int native_created(const struct ukn_request *req)
+{
+	struct native_task *n, *creator;
+	struct task_struct *child;
+	unsigned long flags;
+
+	spin_lock_irqsave(&native_lock, flags);
+	n = xa_load(&native_tasks, req->slot);
+	if (!n || n->generation != req->generation || !n->creator) {
+		spin_unlock_irqrestore(&native_lock, flags);
+		return 0;
+	}
+	creator = n->creator;
+	child = n->owner;
+	if (!child || creator == n || child == creator->owner ||
+	    !req->task || req->arch != NATIVE_APP_ARCH ||
+	    req->result <= 0 || req->result > INT_MAX) {
+		spin_unlock_irqrestore(&native_lock, flags);
+		return -EIO;
+	}
+	if (thread_group_leader(child)) {
+		child->signal->native_child = true;
+		child->signal->native_process_id = req->task;
+		child->signal->native_threads = 1;
+	} else {
+		child->signal->native_threads++;
+	}
+	n->active = true;
+	WRITE_ONCE(creator->created_tid, req->result);
+	wake_up_all(&creator->wait);
+	n->creator = NULL;
+	n->task = req->task;
+	spin_unlock_irqrestore(&native_lock, flags);
+	wake_up_new_task(child);
+	return 0;
 }
 
 enum native_cat {
@@ -610,6 +974,8 @@ static int native_deliver_inner(const struct ukn_request *req, bool *delivered)
 		       (dec.nr == __NR_sendto || dec.nr == __NR_recvfrom))))
 			return -EPROTO;
 	}
+	if (req->type == UKN_CREATE_TASK)
+		return native_created(req);
 	guard(spinlock_irqsave)(&native_lock);
 	n = xa_load(&native_tasks, req->slot);
 	/* A late event can race both retirement and immediate index reuse. */
@@ -918,6 +1284,211 @@ static int native_buffers(struct native_task *n)
 	return 0;
 }
 
+/* Shared cross-mode FD admission check (15.5 & 15.6): reject any non-CLOEXEC
+ * FD >= 3 or any non-CLOEXEC runtime placeholder on FDs 0..2.
+ */
+static int native_check_cross_fds(struct files_struct *files, u32 *streams_out)
+{
+	struct fdtable *fdt;
+	unsigned int fd;
+	u32 streams = 0;
+
+	guard(spinlock)(&files->file_lock);
+	fdt = files_fdtable(files);
+	if (find_next_andnot_bit(fdt->open_fds, fdt->close_on_exec, fdt->max_fds, 3) < fdt->max_fds)
+		return -EOPNOTSUPP;
+	for (fd = 0; fd < 3; fd++) {
+		struct file *file = files_lookup_fd_locked(files, fd);
+
+		if (!file || close_on_exec(fd, files))
+			continue;
+		if (is_native_runtime_file(file))
+			return -EOPNOTSUPP;
+		streams |= UKN_STREAM(fd);
+	}
+	if (streams_out)
+		*streams_out = streams;
+	return 0;
+}
+
+/* Both native ABIs and the guest use one 64-bit kernel signal word.
+ * Caught handlers reset on exec. Explicitly ignored signals survive.
+ */
+static void native_exec_signals(struct ukn_exec *exec)
+{
+	unsigned int sig;
+
+	BUILD_BUG_ON(_NSIG != 64 || sizeof(sigset_t) != sizeof(exec->launch.blocked));
+	guard(spinlock_irq)(&current->sighand->siglock);
+	exec->launch.blocked = current->blocked.sig[0];
+	for (sig = 1; sig <= _NSIG; sig++)
+		if (current->sighand->action[sig - 1].sa.sa_handler == SIG_IGN)
+			exec->launch.ignored |= sigmask(sig);
+}
+
+static void native_activate(struct native_task *n)
+{
+	sigset_t mask;
+
+	/* No guest signal handlers run once the task leaves kwemu. */
+	sigfillset(&mask);
+	set_current_blocked(&mask);
+	set_thread_flag(TIF_KW_NATIVE);
+	native_signal_ready(current->signal);
+}
+
+static int native_validate(struct linux_binprm *bprm)
+{
+	struct elfhdr eh;
+
+	memcpy(&eh, bprm->buf, sizeof(eh));
+	return ukn_validate_elf(bprm->file, &eh, NATIVE_APP_ARCH, true);
+}
+
+static long native_stage_exec(struct native_task *n, struct ukn_exec *exec);
+static int native_check_cross_state(struct files_struct *files, u32 *streams_out);
+
+/* Reject Native -> EMU transitions that would kill siblings in de_thread()
+ * or unshare a shared FD table before uk_native_prepare_emulation() runs.
+ */
+bool uk_native_exec_blocked(const struct linux_binprm *bprm)
+{
+	struct native_task *n;
+
+	if (!test_thread_flag(TIF_KW_NATIVE))
+		return false;
+	n = native_current();
+	if (!n || !n->exec)
+		return true;
+	if (n->exec->committed)
+		return false;
+	if (memcmp(bprm->buf, ELFMAG, SELFMAG))
+		return true;
+	if (!thread_group_leader(current) || !thread_group_empty(current) ||
+	    refcount_read(&n->runtime->refs) != 1 ||
+	    atomic_read(&current->files->count) != 1)
+		return true;
+	return false;
+}
+
+int uk_native_exec(struct linux_binprm *bprm, u64 token)
+{
+	char *args __free(kvfree) = NULL;
+	bool reexec = test_thread_flag(TIF_KW_NATIVE);
+	unsigned long bytes = bprm->exec - bprm->p;
+	struct ukn_exec exec = {
+		.token = token, .argc = bprm->argc, .envc = bprm->envc,
+	};
+	struct native_task *n;
+	size_t arg_bytes = 0;
+	u32 streams = 0;
+	long rc;
+	int i;
+
+	if (!uk_native_proxy_enabled() || bprm->loader || bprm->have_execfd)
+		return -ENOEXEC;
+	rc = native_validate(bprm);
+	if (rc)
+		return rc;
+	if (!bytes || bytes > UKN_ARG_MAX)
+		return -E2BIG;
+
+	/*
+	 * The nascent stack already contains the final arguments, including
+	 * shebang rewrites. Do not reread user pointers from the old mm.
+	 */
+	args = kvmalloc(bytes, GFP_KERNEL);
+	if (!args)
+		return -ENOMEM;
+	if (access_remote_vm(bprm->mm, bprm->p, args, bytes, 0) != bytes)
+		return -EFAULT;
+	for (i = 0; i < bprm->argc; i++) {
+		char *end = memchr(args + arg_bytes, 0, bytes - arg_bytes);
+
+		if (!end)
+			return -EINVAL;
+		arg_bytes = end - args + 1;
+	}
+
+	exec.strings_gpa = uk_ptr_to_gpa(args, bytes);
+	exec.bytes = bytes;
+	if (reexec) {
+		n = native_current();
+		if (!n || !n->exec || !n->runtime)
+			return -EOPNOTSUPP;
+		rc = native_stage_exec(n, &exec);
+		if (rc)
+			return rc;
+		/* No failure may return into the old program after host exec. */
+		bprm->point_of_no_return = true;
+		goto commit;
+	}
+
+	n = native_claim(NULL);
+	if (IS_ERR(n))
+		return PTR_ERR(n);
+	if (!native_signal_pause(current->signal, n)) {
+		rc = -EINTR;
+		goto fail;
+	}
+	rc = native_check_cross_state(current->files, &streams);
+	if (rc)
+		goto fail;
+	n->runtime = native_runtime_alloc(NULL);
+	if (!n->runtime) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	exec.slot = n->slot;
+	exec.generation = n->generation;
+	exec.kind = UKN_EXEC_LAUNCH;
+	exec.launch.streams = streams;
+	native_exec_signals(&exec);
+	rc = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&exec, sizeof(exec)),
+			    sizeof(exec), 0);
+	if (rc)
+		goto fail;
+	/* Submission owns the slot and the arguments until the host replies. */
+	wait_event(n->wait, READ_ONCE(n->start_error) <= 0);
+	rc = READ_ONCE(n->start_error);
+	if (rc)
+		goto fail;
+
+commit:
+	/*
+	 * Host exec succeeded. Flush the old guest mm, close CLOEXEC
+	 * descriptors (including runtime placeholders) and install the new
+	 * creds before any queued syscall can run.
+	 */
+	rc = begin_new_exec(bprm);
+	if (rc)
+		goto fail;
+	if (reexec) {
+		n->buffer = NULL;
+		n->guard = NULL;
+	}
+	setup_new_exec(bprm);
+	rc = setup_arg_pages(bprm, STACK_TOP, EXSTACK_DISABLE_X);
+	if (rc)
+		goto fail;
+	current->mm->arg_end = bprm->p + arg_bytes;
+	current->mm->env_start = current->mm->arg_end;
+	current->mm->env_end = bprm->exec;
+	rc = native_buffers(n);
+	if (rc)
+		goto fail;
+	finalize_exec(bprm);
+	start_thread(current_pt_regs(), 0, bprm->p);
+	if (!reexec)
+		current->thread.native = n;
+	native_activate(n);
+	return 0;
+fail:
+	if (!reexec)
+		native_release(n);
+	return rc < 0 ? rc : -EIO;
+}
+
 struct native_proc_counts {
 	unsigned int active, slots, buffers, pending;
 	unsigned int queued, calls, sleeping, waiters;
@@ -1194,6 +1765,17 @@ static long native_continue(struct native_task *n, struct ukn_request *req, u32 
 	return native_continue_gen(n, req, action, arg, 0);
 }
 
+/* A native parent waits for its host child. On adoption by a different
+ * process, restore normal guest wait and SIGCHLD semantics.
+ */
+void uk_native_reparent(struct task_struct *child)
+{
+	if (child->signal->native_child) {
+		child->signal->native_child = false;
+		child->signal->autoreap = 0;
+	}
+}
+
 /* FIFO opens and accepts can sleep outside the fd lock.
  * Serialize their final publication with the two-kernel fork snapshot.
  */
@@ -1203,6 +1785,102 @@ void uk_native_install_fd(unsigned int fd, struct file *file)
 
 	guard(mutex)(&n->runtime->lock);
 	fd_install(fd, file);
+}
+
+/* The host has validated the original clone ABI and included the exit
+ * signal in the low byte. Stack, TLS and TID pointers stay on the host.
+ */
+static long native_clone(struct native_task *n, struct ukn_request *req)
+{
+	const u64 flags = req->result;
+	struct kernel_clone_args args = {
+		.flags = CLONE_UNTRACED,
+	};
+	struct native_task *child;
+	struct task_struct *p;
+	int kind, tid;
+	long ret;
+
+	if (req->result < 0)
+		return req->result;
+	kind = ukn_clone_classify(flags);
+	if (kind < 0)
+		return kind;
+	if (kind == UKN_CLONE_THREAD) {
+		args.flags |= CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+			      CLONE_THREAD | (flags & CLONE_SYSVSEM);
+	} else {
+		/* Host owns vfork wait and exit reaping. Guest child always
+		 * gets private mm, files, fs and sighand (15.10).
+		 */
+		args.flags |= CLONE_AUTOREAP | (flags & CLONE_SYSVSEM);
+	}
+
+	child = native_claim(n);
+	if (IS_ERR(child))
+		return PTR_ERR(child);
+	if (kind == UKN_CLONE_THREAD) {
+		ret = native_buffers(child);
+		if (ret)
+			goto release;
+		refcount_inc(&n->runtime->refs);
+		child->runtime = n->runtime;
+	} else {
+		child->runtime = native_runtime_alloc(n->runtime->family);
+		if (!child->runtime) {
+			ret = -ENOMEM;
+			goto release;
+		}
+		mutex_lock(&n->runtime->lock);
+		n->fork_locked = true;
+	}
+	p = copy_process(NULL, 0, NUMA_NO_NODE, &args);
+	if (IS_ERR(p)) {
+		ret = PTR_ERR(p);
+		if (ret == -ERESTARTNOINTR)
+			ret = -EINTR;
+		goto unwind;
+	}
+
+	/* Leave the task in TASK_NEW until CREATE_TASK publishes the binding. */
+	set_tsk_thread_flag(p, TIF_KW_NATIVE);
+	p->thread.native = child;
+	scoped_guard(spinlock_irqsave, &native_lock) {
+		child->owner = p;
+		n->created_tid = 0;
+	}
+
+	ret = native_continue_gen(n, req, UKN_CONTINUE_REPORT, child->slot, child->generation);
+	if (n->fork_locked) {
+		n->fork_locked = false;
+		mutex_unlock(&n->runtime->lock);
+	}
+
+	scoped_guard(spinlock_irqsave, &native_lock) {
+		tid = n->created_tid;
+		if (!tid) {
+			/* No host child. Run the guest's ordinary release path once. */
+			child->creator = NULL;
+			child->exit_status = 0;
+		}
+	}
+	if (!tid)
+		wake_up_new_task(p);
+	native_check_exit(n);
+	if (ret || (tid ? req->result != tid : req->result >= 0))
+		do_exit(125 << 8);
+	return req->result;
+
+unwind:
+	if (n->fork_locked) {
+		n->fork_locked = false;
+		mutex_unlock(&n->runtime->lock);
+	}
+	if (child->buffer)
+		native_unmap(child);
+release:
+	native_release(child);
+	return ret;
 }
 
 static bool native_read_vector(int nr)
@@ -1275,6 +1953,9 @@ static long native_syscall6(struct native_task *n, int nr, unsigned long a0,
 	 * if the notify flag was already consumed by other exit work.
 	 */
 	ret = regs->user.x[0];
+	/* A successful exec installed an entry PC, not a restarted SVC. */
+	if (n->exec && n->exec->old_mm != current->mm)
+		return ret;
 	if (regs->user.pc != pc || ret == -ERESTARTSYS || ret == -ERESTARTNOINTR ||
 	    ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK) {
 		regs->user.pc = pc;
@@ -1905,6 +2586,7 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 	return ret;
 }
 
+#include "native_reexec.h"
 #include "native_paths.h"
 #include "native_wait.h"
 #ifdef CONFIG_NET
@@ -1938,6 +2620,12 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		return -ENOSYS;
 	}
 
+	if (nr == __NR_kill)
+		return native_waiter_kill(n, req, slot);
+	if (nr == __NR_clone || nr == __NR_clone3)
+		return native_clone(n, req);
+	if (nr == __NR_execve || nr == __NR_execveat)
+		return native_reexec_call(n, req, slot, nr);
 	if (nr == __NR_openat || nr == __NR_openat2)
 		return native_open(n, req, slot);
 	if (nr == __NR_close_range)
@@ -2052,6 +2740,14 @@ void uk_native_user_loop(struct pt_regs *regs)
 		if (req.type != UKN_SYSCALL)
 			do_exit(125 << 8);
 		resp.result = native_call(n, &req, &resp, &push_meta);
+		if (!test_thread_flag(TIF_KW_NATIVE)) {
+			/* The old binding is gone. Return to the existing emulation
+			 * loop with the registers installed by the ELF loader.
+			 */
+			local_irq_disable();
+			irqentry_exit_to_user_mode(regs);
+			return;
+		}
 		/* Direct VFS calls can defer fput until the next user return. */
 		if (task_work_pending(current))
 			task_work_run();

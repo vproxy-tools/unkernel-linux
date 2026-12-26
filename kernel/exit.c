@@ -691,6 +691,9 @@ static void reparent_leader(struct task_struct *father, struct task_struct *p,
 	if (unlikely(p->exit_state == EXIT_DEAD))
 		return;
 
+#ifdef CONFIG_KW_NATIVE
+	uk_native_reparent(p);
+#endif
 	/* We don't want people slaying init. */
 	p->exit_signal = SIGCHLD;
 
@@ -991,6 +994,10 @@ void __noreturn do_exit(long code)
 	exit_fs(tsk);
 	exit_nsproxy_namespaces(tsk);
 	exit_task_work(tsk);
+#ifdef CONFIG_KW_NATIVE
+	if (group_dead)
+		uk_native_wait_exit();
+#endif
 	exit_thread(tsk);
 
 	sched_autogroup_exit_task(tsk);

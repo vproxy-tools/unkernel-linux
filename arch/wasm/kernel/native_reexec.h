@@ -1,0 +1,445 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (C) 2026 unkernel contributors */
+#ifndef WASM_NATIVE_REEXEC_H
+#define WASM_NATIVE_REEXEC_H
+
+#include <linux/delay.h>
+
+/* Pair with Host wait_exiting_siblings(): after pthread_join() returns on the
+ * Host, the exiting sibling's Guest task may still be finishing do_exit() and
+ * release_task() on another vCPU. Wait briefly only when every sibling is
+ * already exiting; live siblings fail immediately.
+ */
+static void native_wait_exiting_siblings(struct native_task *n)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(200);
+
+	if (!thread_group_leader(current))
+		return;
+	for (;;) {
+		struct task_struct *t;
+		bool all_exiting = true;
+
+		if (thread_group_empty(current) &&
+		    refcount_read(&n->runtime->refs) == 1 &&
+		    atomic_read(&current->files->count) == 1)
+			return;
+		rcu_read_lock();
+		scoped_guard(spinlock_irqsave, &native_lock) {
+			for_each_thread(current, t) {
+				struct native_task *peer;
+
+				if (t == current)
+					continue;
+				if (READ_ONCE(t->flags) & PF_EXITING)
+					continue;
+				peer = t->thread.native;
+				if (!peer || peer->exit_status < 0) {
+					all_exiting = false;
+					break;
+				}
+			}
+		}
+		rcu_read_unlock();
+		if (!all_exiting || time_after(jiffies, deadline) ||
+		    READ_ONCE(n->exit_status) >= 0)
+			return;
+		usleep_range(50, 200);
+	}
+}
+
+/* The host still owns the old image while its launcher stages a pinned
+ * executable and the final arguments selected by the guest binfmt chain.
+ * The guest keeps the same binding and updates the outstanding request
+ * after every continuation, including the final host exec result.
+ */
+static long native_stage_exec(struct native_task *n, struct ukn_exec *exec)
+{
+	struct ukn_request *req = n->exec->request;
+	struct ukn_request event;
+	long ret;
+
+	exec->slot = n->slot;
+	exec->generation = n->generation;
+	exec->kind = UKN_EXEC_REPLACE;
+	exec->replace.task = req->task;
+	exec->replace.id = req->id;
+	exec->replace.arch = NATIVE_APP_ARCH;
+	exec->replace.nr = req->nr;
+	scoped_guard(spinlock_irqsave, &native_lock)
+		n->stage_id = req->id;
+	ret = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(exec, sizeof(*exec)),
+			     sizeof(*exec), 0);
+	if (!ret)
+		ret = native_wait_request(n, &event, true);
+	scoped_guard(spinlock_irqsave, &native_lock)
+		n->stage_id = 0;
+	if (ret)
+		return ret;
+	if (event.type != UKN_STAGED || event.nr != req->nr || event.result > 0)
+		return -EPROTO;
+	if (event.result)
+		return event.result;
+
+	/* Hold the FD mutex while Host replaces image and closes CLOEXEC FDs. */
+	guard(mutex)(&n->runtime->lock);
+	if (!thread_group_leader(current) || !thread_group_empty(current) ||
+	    refcount_read(&n->runtime->refs) != 1 || atomic_read(&current->files->count) != 1)
+		return -EOPNOTSUPP;
+	ret = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
+	if (!ret)
+		ret = req->result > 0 ? -EPROTO : req->result;
+	if (!ret)
+		n->exec->committed = true;
+	return ret;
+}
+
+/* Copy the immutable snapshot before releasing the 68 KiB transport frame.
+ * No original user address is interpreted as a guest pointer.
+ */
+static int native_exec_read(struct native_task *n, struct ukn_request *req,
+			    struct ukn_slot *slot, void *input, size_t size)
+{
+	size_t have = min_t(size_t, size, UKN_DATA_SIZE);
+
+	if (req->input_len != have)
+		return -EPROTO;
+	memcpy(input, slot->data, have);
+	while (have < size) {
+		size_t want = min_t(size_t, size - have, UKN_DATA_SIZE);
+		long ret = native_continue(n, req, UKN_EXEC_MORE, have);
+
+		if (ret)
+			return ret;
+		if (req->result < 0)
+			return req->result;
+		if (!req->result || req->result > want || req->input_len != req->result)
+			return -EPROTO;
+		memcpy(input + have, slot->data, req->result);
+		have += req->result;
+	}
+	/* All input bytes are copied; release the transport frame before exec. */
+	native_free_frame(n->frame, sizeof(*n->frame));
+	n->frame = NULL;
+	return 0;
+}
+
+/* Build an ordinary LP64 argument block in this guest's old mm. Linux
+ * performs the actual exec limits, permission and interpreter checks.
+ */
+static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *input,
+			      size_t size, int nr)
+{
+	const char *path = (const char *)(input + 1);
+	unsigned long __user *vector;
+	size_t bytes, off, strings, i;
+	unsigned long base;
+	int err;
+
+	if (!input->path_bytes || input->path_bytes > PATH_MAX ||
+	    input->bytes > UKN_ARG_MAX || input->argc > input->bytes ||
+	    input->envc > input->bytes - input->argc)
+		return -EINVAL;
+	bytes = input->path_bytes + input->bytes;
+	if (size != sizeof(*input) + bytes ||
+	    strnlen(path, input->path_bytes) != input->path_bytes - 1)
+		return -EINVAL;
+	if (input->flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))
+		return -EINVAL;
+	if (nr == __NR_execve && (input->dirfd != AT_FDCWD || input->flags))
+		return -EINVAL;
+
+	strings = input->argc + input->envc;
+	ctx->length = ALIGN(bytes, sizeof(*vector)) + (strings + 2) * sizeof(*vector);
+	base = native_buffer_map(ctx->length, PROT_READ | PROT_WRITE);
+	if (IS_ERR_VALUE(base))
+		return base;
+	ctx->map = base;
+	if (copy_to_user((void __user *)base, path, bytes))
+		return -EFAULT;
+	vector = (unsigned long __user *)(base + ALIGN(bytes, sizeof(*vector)));
+	off = input->path_bytes;
+	/* Anonymous zeroed memory provides both terminating NULL entries. */
+	for (i = 0; i < strings; i++) {
+		const char *end = memchr(path + off, 0, bytes - off);
+		size_t index = i < input->argc ? i : i + 1;
+
+		if (!end)
+			return -EINVAL;
+		err = put_user(base + off, vector + index);
+		if (err)
+			return err;
+		off = end - path + 1;
+		cond_resched();
+	}
+	return off == bytes ? 0 : -EINVAL;
+}
+
+/* Shared Guest-side cross-mode admission checks (15.5 & 15.6). */
+static int native_check_cross_state(struct files_struct *files, u32 *streams_out)
+{
+	bool has_pending;
+	int err;
+
+	if (!thread_group_leader(current) || !thread_group_empty(current) ||
+	    atomic_read(&files->count) != 1)
+		return -EOPNOTSUPP;
+	scoped_guard(read_lock, &tasklist_lock) {
+		if (!list_empty(&current->children))
+			return -EOPNOTSUPP;
+	}
+	scoped_guard(spinlock_irq, &current->sighand->siglock) {
+		has_pending = !sigisemptyset(&current->pending.signal) ||
+			      !sigisemptyset(&current->signal->shared_pending.signal);
+	}
+	if (has_pending)
+		return -EOPNOTSUPP;
+	err = native_check_cross_fds(files, streams_out);
+	return err;
+}
+
+/* Called with credentials checked and before begin_new_exec commits.
+ * Unified Native -> EMU handoff via UKN_SWITCH_EMU (15.15).
+ */
+int uk_native_prepare_emulation(struct linux_binprm *bprm)
+{
+	struct signal_struct *sig = current->signal;
+	struct native_task *n;
+	struct ukn_request *req;
+	struct pid *saved_tgid = NULL;
+	bool root;
+	long ret;
+
+	if (!test_thread_flag(TIF_KW_NATIVE))
+		return 0;
+	n = native_current();
+	if (!n || !n->exec)
+		return -EOPNOTSUPP;
+	if (n->exec->committed)
+		return 0;
+	if (!native_signal_pause(sig, n))
+		return -EINTR;
+
+	req = n->exec->request;
+	root = sig->native_process_id == n->runtime->family->id;
+
+	guard(mutex)(&n->runtime->lock);
+	if (refcount_read(&n->runtime->refs) != 1) {
+		ret = -EOPNOTSUPP;
+		goto fail;
+	}
+	ret = native_check_cross_state(current->files, NULL);
+	if (ret)
+		goto fail;
+	if (!root) {
+		if (!sig->native_child || !sig->autoreap || sig->native_waiter_gen) {
+			ret = -EOPNOTSUPP;
+			goto fail;
+		}
+		/* Pre-publish waiter TGID + family so a vfork parent waking on
+		 * Host waiter exec can immediately forward signals to Guest.
+		 */
+		scoped_guard(spinlock_irqsave, &native_lock) {
+			if (!n->task || n->waiter.tgid) {
+				ret = -EIO;
+				goto fail;
+			}
+			n->waiter.tgid = get_pid(task_tgid(current));
+			n->waiter.family = n->runtime->family->id;
+		}
+	}
+
+	ret = native_continue(n, req, UKN_SWITCH_EMU, 0);
+	if (!ret) {
+		if (root) {
+			if (req->type == UKN_HOST_RESULT && !req->result) {
+				bprm->point_of_no_return = true;
+				n->exec->root_emu = true;
+				return 0;
+			}
+			ret = req->type == UKN_HOST_RESULT && req->result < 0 ?
+			      req->result : -EPROTO;
+		} else {
+			if (req->type == UKN_EMU_WAIT && req->id && !req->result) {
+				scoped_guard(spinlock_irqsave, &native_lock) {
+					n->waiter.id = req->id;
+					sig->native_waiter_slot = n->slot;
+					sig->native_waiter_gen = n->generation;
+				}
+				bprm->point_of_no_return = true;
+				return 0;
+			}
+			ret = req->type == UKN_HOST_RESULT && req->result < 0 ?
+			      req->result : -EPROTO;
+		}
+	}
+	if (!root) {
+		scoped_guard(spinlock_irqsave, &native_lock) {
+			saved_tgid = n->waiter.tgid;
+			n->waiter = (struct native_waiter){};
+		}
+		put_pid(saved_tgid);
+	}
+fail:
+	native_signal_ready(sig);
+	return ret;
+}
+
+/* Complete the group's single registered Host waiter in O(1) on final exit. */
+void uk_native_wait_exit(void)
+{
+	struct signal_struct *sig = current->signal;
+	struct ukn_response resp = { .action = UKN_RETURN };
+	struct pid *tgid = NULL;
+	u64 task = 0, id = 0;
+	u32 slot, gen;
+	int status;
+
+	if (!uk_native_proxy_enabled())
+		return;
+	scoped_guard(spinlock_irqsave, &native_lock) {
+		struct native_task *n;
+
+		gen = sig->native_waiter_gen;
+		if (!gen)
+			return;
+		slot = sig->native_waiter_slot;
+		sig->native_waiter_slot = 0;
+		sig->native_waiter_gen = 0;
+		n = xa_load(&native_tasks, slot);
+		if (!n || n->generation != gen || !n->waiter.id ||
+		    n->waiter.tgid != task_tgid(current))
+			return;
+		tgid = n->waiter.tgid;
+		id = n->waiter.id;
+		task = n->task;
+		n->waiter = (struct native_waiter){};
+		native_retire_locked(n);
+	}
+	status = sig->flags & SIGNAL_GROUP_EXIT ? sig->group_exit_code : current->exit_code;
+	resp.id = id;
+	resp.slot = slot;
+	resp.result = status & 0xffff;
+	if (task && uk_native_host(UK_YIELD_NATIVE_SEND,
+				   uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0))
+		uk_native_host(UK_YIELD_NATIVE_SIGNAL, task, SIGKILL, UKN_SIGNAL_FORCE);
+	put_pid(tgid);
+}
+
+/* Resolve a Host waiter by O(1) slot/generation within this launch tree,
+ * then apply Linux process-directed signal permission checks in the guest.
+ */
+static long native_waiter_kill(struct native_task *sender, struct ukn_request *req,
+			       struct ukn_slot *slot)
+{
+	u64 target_slot = READ_ONCE(slot->args[0]);
+	int sig = READ_ONCE(slot->args[1]);
+	u64 target_gen = READ_ONCE(slot->args[2]);
+	struct native_task *n;
+	struct pid *pid = NULL;
+	int ret;
+
+	if (req->result < 0)
+		return req->result;
+	if (!req->result || target_slot >= task_limit || !target_gen || target_gen > U32_MAX)
+		return -ESRCH;
+	if (!valid_signal(sig))
+		return -EINVAL;
+	scoped_guard(spinlock_irqsave, &native_lock) {
+		n = xa_load(&native_tasks, target_slot);
+		if (n && n->generation == (u32)target_gen && n->task == (u64)req->result &&
+		    n->waiter.tgid && n->waiter.family == sender->runtime->family->id)
+			pid = get_pid(n->waiter.tgid);
+	}
+	if (!pid)
+		return -ESRCH;
+	ret = native_kill_pid(pid, sig, PIDTYPE_TGID, SEND_SIG_NOINFO, false);
+	put_pid(pid);
+	return ret;
+}
+
+/* begin_new_exec has already reset caught handlers and made sighand
+ * private. Apply the host's current ignore set before unblocking signals.
+ */
+static void native_resume_emulation(struct native_task *n, struct native_reexec *ctx)
+{
+	struct ukn_response final = {
+		.action = UKN_RETURN,
+		.id = ctx->request->id,
+		.slot = n->slot,
+		.result = 0,
+	};
+	sigset_t mask;
+	unsigned int sig;
+
+	for (sig = 1; sig <= _NSIG; sig++) {
+		struct k_sigaction act = {};
+
+		if (sig_kernel_only(sig))
+			continue;
+		act.sa.sa_handler = ctx->ignored & sigmask(sig) ? SIG_IGN : SIG_DFL;
+		if (current->sighand->action[sig - 1].sa.sa_handler != act.sa.sa_handler)
+			do_sigaction(sig, &act, NULL);
+	}
+	siginitset(&mask, ctx->blocked);
+	set_current_blocked(&mask);
+	clear_thread_flag(TIF_KW_NATIVE);
+	native_detach(n, ctx->root_emu ? &final : NULL);
+}
+
+static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+			       struct ukn_slot *slot, int nr)
+{
+	struct native_reexec ctx = { .request = req, .old_mm = current->mm };
+	struct ukn_exec_input *input __free(kvfree) = NULL;
+	unsigned long argv, envp;
+	int dirfd, flags;
+	size_t size = req->result;
+	long ret;
+
+	if (req->result < 0)
+		return req->result;
+	if (size < sizeof(*input) || size > sizeof(*input) + PATH_MAX + UKN_ARG_MAX)
+		return -E2BIG;
+	input = kvmalloc(size, GFP_KERNEL);
+	if (!input)
+		return -ENOMEM;
+	ret = native_exec_read(n, req, slot, input, size);
+	if (ret)
+		return ret;
+	ret = native_exec_vector(&ctx, input, size, nr);
+	if (ret)
+		goto out;
+	argv = ctx.map + ALIGN(size - sizeof(*input), sizeof(unsigned long));
+	envp = argv + (input->argc + 1) * sizeof(unsigned long);
+	dirfd = input->dirfd;
+	flags = input->flags;
+	ctx.blocked = input->blocked;
+	ctx.ignored = input->ignored;
+	kvfree(no_free_ptr(input));
+	native_wait_exiting_siblings(n);
+	n->exec = &ctx;
+	ret = native_syscall6(n, __NR_execveat, dirfd, ctx.map, argv, envp, flags, 0);
+	if (current->mm != ctx.old_mm) {
+		/* exec_mmap replaced the address space. Old mappings are gone;
+		 * never munmap their addresses in the new mm.
+		 */
+		ctx.map = 0;
+		if (!ctx.committed) {
+			n->buffer = NULL;
+			n->guard = NULL;
+			if (ret)
+				do_exit(125 << 8);
+			native_resume_emulation(n, &ctx);
+			return 0;
+		}
+	}
+	n->exec = NULL;
+	if (READ_ONCE(current->signal->native_changing))
+		native_signal_ready(current->signal);
+out:
+	if (ctx.map)
+		native_buffer_unmap(ctx.map, ctx.length);
+	return ret;
+}
+#endif

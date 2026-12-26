@@ -40,6 +40,7 @@ static const struct {
 #else
 		UK_ARCH_X86_64,
 #endif
+		UK_IMG_FLAG_NATIVE |
 		UK_IMG_FLAG_HOST_FILE |
 		(IS_ENABLED(CONFIG_INET) ? UK_IMG_FLAG_HOST_SOCKET : 0) |
 		(IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0) |

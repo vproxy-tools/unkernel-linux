@@ -78,6 +78,10 @@
 #include <trace/events/task.h>
 #include "internal.h"
 #include "kwfile.h"
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#include <linux/elf.h>
+#endif
 
 #include <trace/events/sched.h>
 
@@ -1147,6 +1151,10 @@ int begin_new_exec(struct linux_binprm * bprm)
 	struct task_struct *me = current;
 	int retval;
 
+#ifdef CONFIG_KW_NATIVE
+	if (uk_native_exec_blocked(bprm))
+		return -EOPNOTSUPP;
+#endif
 	/* A pending PT_INTERP substitution this format cannot consume. */
 	if (bprm->loader)
 		return -ENOEXEC;
@@ -1155,6 +1163,12 @@ int begin_new_exec(struct linux_binprm * bprm)
 	retval = bprm_creds_from_file(bprm);
 	if (retval)
 		return retval;
+
+#ifdef CONFIG_KW_NATIVE
+	retval = uk_native_prepare_emulation(bprm);
+	if (retval)
+		return retval;
+#endif
 
 	/*
 	 * This tracepoint marks the point before flushing the old exec where
@@ -1781,6 +1795,20 @@ static int search_binary_handler(struct linux_binprm *bprm)
 	retval = security_bprm_check(bprm);
 	if (retval)
 		return retval;
+
+#ifdef CONFIG_KW_NATIVE
+	/* Scripts return here with their interpreter. Never fall back to
+	 * another binfmt after the selected native loader rejects an ELF.
+	 */
+	if (!memcmp(bprm->buf, ELFMAG, SELFMAG)) {
+		u64 token = kwfile_native_token(bprm->file);
+
+		if (token)
+			return uk_native_exec(bprm, token);
+		if (uk_native_exec_blocked(bprm))
+			return -EOPNOTSUPP;
+	}
+#endif
 
 	read_lock(&binfmt_lock);
 	list_for_each_entry(fmt, &formats, lh) {

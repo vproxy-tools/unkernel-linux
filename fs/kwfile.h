@@ -8,6 +8,7 @@
 #ifdef CONFIG_KW_NATIVE
 #include <linux/sched.h>
 
+u64 kwfile_native_token(struct file *file);
 bool kwfile_mount(const struct path *path);
 const struct path *kwfile_root(struct file *file);
 int kwfile_resolve(struct filename *name, const struct path *root, const char **path,
