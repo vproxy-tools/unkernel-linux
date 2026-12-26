@@ -34,6 +34,9 @@ static struct signal_struct init_signals = {
 #endif
 	.cred_guard_mutex = __MUTEX_INITIALIZER(init_signals.cred_guard_mutex),
 	.exec_update_lock = __RWSEM_INITIALIZER(init_signals.exec_update_lock),
+#ifdef CONFIG_KW_NATIVE
+	.native_signal_wait = __WAIT_QUEUE_HEAD_INITIALIZER(init_signals.native_signal_wait),
+#endif
 #ifdef CONFIG_POSIX_TIMERS
 	.posix_timers		= HLIST_HEAD_INIT,
 	.ignored_posix_timers	= HLIST_HEAD_INIT,

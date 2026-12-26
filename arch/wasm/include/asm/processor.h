@@ -27,6 +27,9 @@
 
 struct task_struct;
 struct pt_regs;
+#ifdef CONFIG_KW_NATIVE
+struct native_task;
+#endif
 
 #ifdef CONFIG_SMP
 /*
@@ -50,6 +53,7 @@ void kw_cond_resched_poll(void);
 struct thread_struct {
 #ifdef CONFIG_KW_NATIVE
 	unsigned long sp;
+	struct native_task *native;
 #endif
 	int (*fn)(void *);	/* kernel thread entry (until first run) */
 	void *fn_arg;

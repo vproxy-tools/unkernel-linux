@@ -17,6 +17,7 @@
 #include <asm/random.h>
 #include <asm/wasm.h>
 #include <uk_runtime_abi.h>
+#include "native_user.h"
 
 #ifdef __aarch64__
 #define UK_BASE_ALIGN SZ_16K
@@ -107,6 +108,11 @@ static s64 host3(u32 kind, u64 a0, u64 a1, u64 a2)
 	struct uk_yield_req req = { .kind = kind, .basic = { a0, a1, a2 } };
 
 	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), &req);
+}
+
+s64 uk_native_host(u32 kind, u64 gpa, u64 len, u32 policy)
+{
+	return host3(kind, gpa, len, policy);
 }
 
 bool uk_host_file_enabled(void)
@@ -258,7 +264,7 @@ void __init __noreturn uk_start(const struct uk_boot_info *info)
 #else
 	    boot.nr_cpus != 1 ||
 #endif
-	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, UK_BASE_ALIGN))
+	    memory_end > (64ULL << 30) || !IS_ALIGNED(uk_phys_base, UK_BASE_ALIGN))
 		wasm_halt(1);
 
 	reg.host_irqs_gpa = uk_ptr_to_gpa(&wasm_host_irqs, sizeof(wasm_host_irqs));
@@ -345,10 +351,16 @@ void __init wasm_load_initrd(void)
 		panic("Cannot reserve native initrd");
 }
 
+void __init uk_native_reserve(void)
+{
+	if (boot.flags & UK_BOOT_FLAG_NATIVE)
+		uk_native_reserve_pool(boot.nr_cpus);
+}
+
 void __init setup_boot_rng(void)
 {
 	u8 seed[32];
-	u32 gpa = uk_ptr_to_gpa(seed, sizeof(seed));
+	u64 gpa = uk_ptr_to_gpa(seed, sizeof(seed));
 
 	if (!WARN_ON(host(UK_YIELD_RANDOM, gpa, sizeof(seed))))
 		add_bootloader_randomness(seed, sizeof(seed));

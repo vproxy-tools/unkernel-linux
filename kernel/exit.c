@@ -75,6 +75,9 @@
 
 #include <asm/unistd.h>
 #include <asm/mmu_context.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 
 #include "exit.h"
 
@@ -971,6 +974,9 @@ void __noreturn do_exit(long code)
 	 */
 	unwind_deferred_task_exit(tsk);
 
+#ifdef CONFIG_KW_NATIVE
+	uk_native_exit();
+#endif
 	exit_mm();
 
 	if (group_dead)

@@ -254,6 +254,18 @@ struct signal_struct {
 						 * and may have inconsistent
 						 * permissions.
 						 */
+#ifdef CONFIG_KW_NATIVE
+	u64 native_process_id;
+	u64 native_signal_epoch;
+	wait_queue_head_t native_signal_wait;
+	unsigned int native_signallers;
+	unsigned int native_threads;
+	u32 native_waiter_slot;
+	u32 native_waiter_gen;
+	bool native_child;
+	bool native_changing;
+	bool native_host_killed;
+#endif
 } __randomize_layout;
 
 /*

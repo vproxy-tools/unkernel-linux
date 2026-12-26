@@ -28,6 +28,7 @@
 #include <asm/park.h>
 #ifdef CONFIG_KW_NATIVE
 #include <asm/native.h>
+#include "native_user.h"
 #endif
 #include <asm/wasm.h>
 
@@ -451,6 +452,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	struct pt_regs *childregs = task_pt_regs(p);
 
 	task_thread_info(p)->flags |= _TIF_NEVER_RUN;
+#ifdef CONFIG_KW_NATIVE
+	p->thread.native = NULL;
+#endif
 
 	if (unlikely(args->fn)) {
 		/* Kernel thread (or user worker). */

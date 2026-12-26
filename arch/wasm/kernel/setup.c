@@ -11,6 +11,9 @@
 #include <asm/sections.h>
 #include <asm/smp.h>
 #include <asm/wasm.h>
+#ifdef CONFIG_KW_NATIVE
+#include "native_user.h"
+#endif
 
 unsigned long memory_start;
 EXPORT_SYMBOL(memory_start);
@@ -57,6 +60,10 @@ void __init setup_arch(char **cmdline_p)
 
 #ifdef CONFIG_BLK_DEV_INITRD
 	wasm_load_initrd();
+#endif
+
+#ifdef CONFIG_KW_NATIVE
+	uk_native_reserve();
 #endif
 
 	max_pfn = PFN_DOWN(memory_end);

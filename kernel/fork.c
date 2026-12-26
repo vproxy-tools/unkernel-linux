@@ -1799,6 +1799,9 @@ static int copy_signal(u64 clone_flags, struct task_struct *tsk)
 
 	mutex_init(&sig->cred_guard_mutex);
 	init_rwsem(&sig->exec_update_lock);
+#ifdef CONFIG_KW_NATIVE
+	init_waitqueue_head(&sig->native_signal_wait);
+#endif
 
 	return 0;
 }

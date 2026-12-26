@@ -22,6 +22,7 @@
 #include <asm/syscall.h>
 #include <asm/tlbflush.h>
 #include <asm/wasm.h>
+#include "native_user.h"
 
 /*
  * Instructions per slice; timers, host IRQs and the host yield are checked
@@ -53,7 +54,7 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
 	return sys_ni_syscall();
 }
 
-static void do_syscall(struct pt_regs *regs)
+void do_syscall(struct pt_regs *regs)
 {
 	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
 	long nr = (int)regs->user.x[8];
@@ -151,6 +152,13 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
 		u64 prof_rest, step_rest = 0;
 		bool prof, step;
 
+#ifdef CONFIG_KW_NATIVE
+		if (unlikely(test_thread_flag(TIF_KW_NATIVE))) {
+			uk_native_user_loop(regs);
+			/* An exec can return on another CPU. Reload wasm_kw_cpu. */
+			continue;
+		}
+#endif
 		regs->cause = PT_CAUSE_NONE;
 
 		/*

@@ -306,9 +306,15 @@ static int kwshm_attach(struct kwshm_export_rec *e, struct kwshm_pins *p)
 		struct folio *f = p->folios[i];
 
 		for (j = i ? 0 : p->first >> PAGE_SHIFT;
-		     j < folio_nr_pages(f) && k < p->npages; j++)
-			/* Guest RAM is below 4 GiB (the lowered build relies on it too). */
-			tab[k++] = (u32)__pa(folio_address(f)) + (j << PAGE_SHIFT);
+		     j < folio_nr_pages(f) && k < p->npages; j++) {
+			unsigned long pa = __pa(folio_address(f)) + (j << PAGE_SHIFT);
+
+			if (pa > U32_MAX) {
+				kvfree(tab);
+				return -E2BIG;
+			}
+			tab[k++] = (u32)pa;
+		}
 	}
 	kwshm_host_attach(e->id, e->flags, e->gen, p->size, tab, k);
 	kvfree(tab);

@@ -15,6 +15,9 @@ bool uk_host_file_enabled(void);
 bool uk_host_wide_ino(void);
 s64 uk_host_file(struct uk_host_file_req *req);
 
+bool uk_native_proxy_enabled(void);
+void uk_native_exit(void);
+
 struct task_struct;
 struct uk_yield_req;
 struct uk_host_socket_req;
@@ -43,7 +46,7 @@ static inline void *uk_gpa_to_ptr_opt(u64 gpa)
 	return uk_gpa_to_ptr(gpa, 1);
 }
 
-static inline u32 uk_ptr_to_gpa(const void *p, unsigned long len)
+static inline u64 uk_ptr_to_gpa(const void *p, unsigned long len)
 {
 	if (!p && !len)
 		return 0;
