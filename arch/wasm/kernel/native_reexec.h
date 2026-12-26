@@ -120,8 +120,7 @@ static int native_exec_read(struct native_task *n, struct ukn_request *req,
 		have += req->result;
 	}
 	/* All input bytes are copied; release the transport frame before exec. */
-	native_free_frame(n->frame, sizeof(*n->frame));
-	n->frame = NULL;
+	native_release_task_frame(n);
 	return 0;
 }
 

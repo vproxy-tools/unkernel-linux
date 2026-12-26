@@ -147,7 +147,7 @@ static long native_transfer(const struct ukn_request *req, struct ukn_slot *fram
  * UK_YIELD_NATIVE_REPLY yield (and single Host UKN_EXCHANGE ioctl).
  */
 static long native_reply(struct native_task *n, const struct ukn_request *req,
-			 struct ukn_response *resp, bool push_meta)
+			 struct ukn_response *resp, bool push_meta, bool release_pool)
 {
 	struct ukn_slot *frame = n->frame;
 	bool need_meta = push_meta || resp->action == UKN_COPY_ADDR ||
@@ -161,13 +161,58 @@ static long native_reply(struct native_task *n, const struct ukn_request *req,
 	long ret;
 
 	resp->slot = n->slot;
+	if (n->ring_slot_id) {
+		u32 k = n->ring_slot_id - 1;
+		struct ukn_ring_slot_meta *m = &native_ring_ctrl->slots[k];
+		u32 push_off = 0, push_len = 0;
+		struct ukn_slot *saved_frame = NULL;
+
+		if (push) {
+			u32 len = resp->action == UKN_MSG_OUT ? frame->msg.copied : resp->len;
+			size_t metadata = need_meta ? ukn_metadata_size(req) : 0;
+
+			if (metadata && len) {
+				push_off = 0;
+				push_len = UKN_PAGE_SIZE + len;
+				atomic64_inc(&transfers);
+				atomic64_add(metadata + len, &transfer_bytes);
+			} else if (metadata) {
+				push_off = 0;
+				push_len = metadata;
+				atomic64_inc(&transfers);
+				atomic64_add(metadata, &transfer_bytes);
+			} else if (len) {
+				push_off = UKN_PAGE_SIZE;
+				push_len = len;
+				atomic64_inc(&transfers);
+				atomic64_add(len, &transfer_bytes);
+			}
+		}
+		if (!release_pool) {
+			saved_frame = native_alloc_frame(sizeof(*saved_frame), false);
+			if (!saved_frame)
+				return -ENOMEM;
+			memcpy(saved_frame, frame, UKN_PAGE_SIZE);
+		}
+		m->resp = *resp;
+		m->push_off = push_off;
+		m->push_len = push_len;
+		ring_store_rel(&m->state, UKN_RSLOT_REPLY_READY);
+		ring_mb();
+		if (ring_load_acq(&m->app_sleeping))
+			uk_native_host(UK_YIELD_NATIVE_RING_WAKE, k, 0, 0);
+		atomic64_sub(sizeof(*frame), &private_bytes);
+		n->ring_slot_id = 0;
+		n->frame = saved_frame;
+		return 0;
+	}
 	rarg.resp = *resp;
 	if (push) {
 		u32 len = resp->action == UKN_MSG_OUT ? frame->msg.copied : resp->len;
 		size_t metadata = need_meta ? ukn_metadata_size(req) : 0;
 
 		if (metadata && len) {
-			if (UKN_PAGE_SIZE + len <= UKN_DATA_SIZE) {
+			if (UKN_PAGE_SIZE + len <= UKN_SLOT_SIZE) {
 				rarg.push_gpa = uk_ptr_to_gpa(frame, UKN_PAGE_SIZE + len);
 				rarg.push_offset = 0;
 				rarg.push_len = UKN_PAGE_SIZE + len;
@@ -197,8 +242,19 @@ static long native_reply(struct native_task *n, const struct ukn_request *req,
 			atomic64_add(len, &transfer_bytes);
 		}
 	}
-	return uk_native_host(UK_YIELD_NATIVE_REPLY,
-			      uk_ptr_to_gpa(&rarg, sizeof(rarg)), 0, 0);
+	if (release_pool && n->frame_pool_id) {
+		rarg.flags |= UKN_REPLY_POOL_VALID |
+			(((u32)(n->frame_pool_id - 1) & UKN_REPLY_POOL_MASK) <<
+			 UKN_REPLY_POOL_SHIFT);
+	}
+	ret = uk_native_host(UK_YIELD_NATIVE_REPLY,
+			     uk_ptr_to_gpa(&rarg, sizeof(rarg)), 0, 0);
+	if (release_pool && n->frame_pool_id) {
+		atomic64_sub(sizeof(*n->frame), &private_bytes);
+		n->frame = NULL;
+		n->frame_pool_id = 0;
+	}
+	return ret;
 }
 
 #endif

@@ -127,6 +127,7 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 		if (accept)
 			listener = fget(first);
 	}
+	slot = n->frame;
 	if (accept) {
 		struct proto_accept_arg arg = {};
 
@@ -266,8 +267,10 @@ static long native_socket_io(struct native_task *n, struct ukn_request *req,
 		req->result = req->prepared;
 	} else {
 		/* Empty datagrams can still wait for data. */
-		native_send(n, req, &copy, false);
+		native_send(n, req, &copy, false, false);
 		native_recv(n, req);
+		slot = n->frame;
+		vec.iov_base = slot->data;
 		if (req->type != UKN_COPIED || req->nr != original ||
 		    req->result < -MAX_ERRNO || req->result > (long)len)
 			do_exit(125 << 8);
