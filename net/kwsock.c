@@ -1101,7 +1101,7 @@ int kwsock_available(void)
 	return kwsock_status;
 }
 
-static int __init kwsock_init(void)
+static int __init kwsock_register(void)
 {
 	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_RING };
 
@@ -1147,5 +1147,20 @@ unregister:
 #endif
 	proto_unregister(&kwsock_proto);
 	return kwsock_status;
+}
+/* The initial namespace needs an explicit host grant. The dummy-link
+ * protocol only selects the backend in a separate network namespace.
+ */
+static int __init kwsock_init(void)
+{
+	const char *net = uk_boot_option("host_net");
+	int err = kwsock_register();
+
+	if (net && !strcmp(net, "init")) {
+		if (err || !uk_host_socket_enabled())
+			panic("Cannot enable host network (%d)", err ?: -ENODEV);
+		WRITE_ONCE(init_net.kw_host_socket, true);
+	}
+	return err;
 }
 device_initcall(kwsock_init);

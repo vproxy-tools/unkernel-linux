@@ -948,7 +948,8 @@ void __noreturn do_exit(long code)
 			 * Zero is a valid exit_group(0), even when the last proxy
 			 * thread exited with a transport error during teardown.
 			 */
-			if (uk_native_only_enabled())
+			uk_boot_drain_stdio();
+			if (uk_poweroff_on_init_exit())
 				uk_native_init_exit(tsk->signal->group_exit_code);
 #endif
 			panic("Attempted to kill init! exitcode=0x%08x\n",

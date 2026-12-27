@@ -7,7 +7,7 @@
 	X(kill) X(getppid) X(getpgid) X(getsid) \
 	X(prctl) X(getuid) X(geteuid) X(getgid) \
 	X(getegid) X(setuid) X(setgid) X(setreuid) \
-	X(setregid) X(setresuid) X(setresgid) X(setsid) \
+	X(setregid) X(setresuid) X(setresgid) X(setpgid) X(setsid) \
 	X(reboot) X(fcntl) X(lseek) X(fsync) \
 	X(fdatasync) X(flock) X(ftruncate) X(fallocate) X(fchmod) X(fchown) \
 	X(fchdir) X(umask) X(listen) X(shutdown) \

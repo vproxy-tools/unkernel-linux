@@ -17,7 +17,12 @@ struct uk_native_mmap_arg;
 bool uk_host_file_enabled(void);
 bool uk_host_wide_ino(void);
 bool uk_native_only_enabled(void);
+bool uk_native_has_rootfs(void);
 const void *uk_boot_spec_data(size_t *size);
+const char *uk_boot_option(const char *key);
+void uk_boot_exec_done(void);
+void uk_boot_drain_stdio(void);
+bool uk_poweroff_on_init_exit(void);
 void __noreturn wasm_halt_status(int code, int status);
 void __noreturn uk_native_init_exit(int status);
 int uk_native_kernel_exec_kwbox(void);
@@ -140,6 +145,7 @@ int uk_native_kill_permission(struct task_struct *target, int sig, struct kernel
 int uk_native_pidfd_send_signal(struct pid *pid, enum pid_type type, struct kernel_siginfo *info,
 				bool supplied);
 int uk_native_kill(pid_t pid, int sig);
+void uk_native_tty_signal(struct pid *pgrp, int sig);
 void uk_native_reparent(struct task_struct *child);
 struct uk_yield_req;
 struct uk_host_socket_req;

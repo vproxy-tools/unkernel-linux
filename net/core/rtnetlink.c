@@ -4001,8 +4001,9 @@ static int rtnl_newlink_create(struct sk_buff *skb, struct ifinfomsg *ifm,
 	/* Moving an existing link also emits NETDEV_REGISTER. Only creation
 	 * here can permanently select the backend in the destination net.
 	 */
-	if (!net_eq(tgt_net, &init_net) && !strcmp(ops->kind, "dummy") &&
-	    !strcmp(dev->name, "host_syscall0")) {
+	if (!strcmp(ops->kind, "dummy") &&
+	    !strcmp(dev->name, "host_syscall0") &&
+	    !net_eq(tgt_net, &init_net)) {
 		err = kwsock_available();
 		if (err)
 			goto out_unregister;

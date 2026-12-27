@@ -41,6 +41,9 @@
 #include <linux/ratelimit.h>
 #include <linux/sched.h>
 #include <linux/signal.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/tty.h>
@@ -1045,7 +1048,13 @@ static void __isig(int sig, struct tty_struct *tty)
 {
 	struct pid *tty_pgrp = tty_get_pgrp(tty);
 	if (tty_pgrp) {
-		kill_pgrp(tty_pgrp, sig, 1);
+#ifdef CONFIG_KW_NATIVE
+		/* A proxy task executes its user signal handlers on the host. */
+		if (uk_native_proxy_enabled())
+			uk_native_tty_signal(tty_pgrp, sig);
+		else
+#endif
+			kill_pgrp(tty_pgrp, sig, 1);
 		put_pid(tty_pgrp);
 	}
 }

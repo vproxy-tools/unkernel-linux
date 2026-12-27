@@ -33,6 +33,7 @@
 #include <linux/net.h>
 #include <linux/netdevice.h>
 #include <linux/pipe_fs_i.h>
+#include <linux/poll.h>
 #include <linux/proc_fs.h>
 #include <linux/ptrace.h>
 #include <linux/refcount.h>
@@ -63,6 +64,7 @@
 #include "../../../fs/kwfile.h"
 #include <uk_native.h>
 #include <uk_native_kernel.h>
+#include <uk_device_ids.h>
 #include <uk_runtime_abi.h>
 #include <net/sock.h>
 #include "native_user.h"
@@ -596,6 +598,11 @@ int uk_native_pidfd_send_signal(struct pid *pid, enum pid_type type, struct kern
 	return native_kill_pid(pid, info->si_signo, type, info, supplied);
 }
 
+void uk_native_tty_signal(struct pid *pgrp, int sig)
+{
+	native_kill_group(0, pgrp, sig, SEND_SIG_PRIV, false);
+}
+
 int uk_native_kill(pid_t pid, int sig)
 {
 	struct pid *target;
@@ -873,6 +880,7 @@ static const u8 native_class[NATIVE_NR(syscalls)] = {
 	[NATIVE_NR(getsid)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(setuid)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(setgid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setpgid)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(setsid)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(setreuid)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(setregid)] = NATIVE_CAT_CORE,
@@ -1437,7 +1445,7 @@ static int native_validate(struct linux_binprm *bprm)
 
 	memcpy(&eh, bprm->buf, sizeof(eh));
 	return ukn_validate_elf_ex(bprm->file, &eh, NATIVE_APP_ARCH, true,
-				   uk_native_only_enabled());
+				   uk_native_has_rootfs());
 }
 
 static long native_stage_exec(struct native_task *n, struct ukn_exec *exec, size_t image_len);
@@ -1808,10 +1816,103 @@ static const struct proc_ops native_boot_spec_ops = {
 	.proc_lseek = default_llseek,
 };
 
+/* The host opts into this one-shot protocol. CPU 0 serializes events with
+ * exit, including when the launching thread runs on a secondary CPU.
+ */
+static bool ready_on_exec;
+static bool has_relay, draining;
+static DECLARE_WAIT_QUEUE_HEAD(drain_wait);
+static DECLARE_COMPLETION(relay_done);
+
+/* The global init has no parent to reap it. Notify its stream relay at the
+ * same point that would otherwise halt the machine. A stuck reader or a
+ * descendant retaining stdout must not keep the VM alive indefinitely.
+ */
+void uk_boot_drain_stdio(void)
+{
+	if (!READ_ONCE(has_relay))
+		return;
+	WRITE_ONCE(draining, true);
+	wake_up_all(&drain_wait);
+	wait_for_completion_timeout(&relay_done, msecs_to_jiffies(2000));
+}
+
+static __poll_t boot_status_poll(struct file *file, poll_table *wait)
+{
+	poll_wait(file, &drain_wait, wait);
+	return READ_ONCE(draining) ? EPOLLIN : 0;
+}
+
+static long boot_notify(u32 op, const char *detail, size_t len)
+{
+	struct uk_yield_req req = {
+		.kind = UK_YIELD_DEVICE,
+		.device = {
+			.device_id = UK_DEV_BOOT,
+			.op_id = op,
+			.argc = 2,
+			.args = { len ? uk_ptr_to_gpa(detail, len) : 0, len },
+		},
+	};
+
+	return uk_host_device(&req);
+}
+
+void uk_boot_exec_done(void)
+{
+	if (ready_on_exec) {
+		ready_on_exec = false;
+		boot_notify(2, NULL, 0);
+	}
+}
+
+static ssize_t boot_status_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *pos)
+{
+	char *msg __free(kfree) = NULL;
+	long rc;
+
+	if (!count || count > PATH_MAX + 128)
+		return -EINVAL;
+	msg = memdup_user_nul(buf, count);
+	if (IS_ERR(msg))
+		return PTR_ERR(msg);
+	if (!strcmp(msg, "configured"))
+		rc = boot_notify(1, NULL, 0);
+	else if (!strcmp(msg, "ready"))
+		rc = boot_notify(2, NULL, 0);
+	else if (!strncmp(msg, "failed ", 7))
+		rc = boot_notify(3, msg + 7, count - 7);
+	else if (!strcmp(msg, "relay") && is_global_init(current)) {
+		WRITE_ONCE(has_relay, true);
+		rc = 0;
+	} else if (!strcmp(msg, "drained")) {
+		complete_all(&relay_done);
+		rc = 0;
+	} else if (!strcmp(msg, "exec") && is_global_init(current)) {
+		ready_on_exec = true;
+		rc = 0;
+	} else {
+		return -EINVAL;
+	}
+	return rc < 0 ? rc : count;
+}
+
+static const struct proc_ops boot_status_ops = {
+	.proc_write = boot_status_write,
+	.proc_poll = boot_status_poll,
+};
+
 static int __init native_user_init(void)
 {
 	int ret;
 
+	if (uk_boot_spec_data(NULL) &&
+	    !proc_create("kw-boot", 0400, NULL, &native_boot_spec_ops))
+		return -ENOMEM;
+	if (uk_boot_option("notify") &&
+	    !proc_create("kw-boot-status", 0600, NULL, &boot_status_ops))
+		return -ENOMEM;
 	if (!task_limit)
 		return 0;
 	{
@@ -1866,12 +1967,6 @@ static int __init native_user_init(void)
 		goto remove_stats;
 	if (!proc_create_single("kw_native_maps", 0444, NULL, native_maps_show))
 		goto remove_transport;
-	if (uk_native_only_enabled()) {
-		size_t bsz = 0;
-
-		if (uk_boot_spec_data(&bsz))
-			proc_create("kw-boot", 0400, NULL, &native_boot_spec_ops);
-	}
 	ret = native_relay_init();
 	if (ret) {
 		remove_proc_entry("kw_native_maps", NULL);
@@ -3056,7 +3151,7 @@ static long native_open(struct native_task *n, struct ukn_request *req, struct u
 	 * the guest proxy mm. Request only this process's memory accounting.
 	 */
 	if (!strcmp(path, "/proc/self/smaps") ||
-	    (!uk_native_only_enabled() && ukn_runtime_path(NATIVE_APP_ARCH, path))) {
+	    (!uk_native_has_rootfs() && ukn_runtime_path(NATIVE_APP_ARCH, path))) {
 		struct file *file;
 
 		if (strict && how.mode)
@@ -3346,6 +3441,14 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 	unsigned int fd;
 	int nr = req->nr;
 
+	/* Native PID 1 must drain before host exit kills the relay. EMU
+	 * init can wait in do_exit() because the relay is still running.
+	 */
+	if (nr == NATIVE_NR(exit) || nr == NATIVE_NR(exit_group)) {
+		if (is_global_init(current))
+			uk_boot_drain_stdio();
+		return 0;
+	}
 	if (!slot)
 		return -ENOMEM;
 	switch (cat) {
@@ -3478,6 +3581,9 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		return native_syscall6(n, nr, (u32)READ_ONCE(slot->args[0]),
 				       (u32)READ_ONCE(slot->args[1]),
 				       (u32)READ_ONCE(slot->args[2]), 0, 0, 0);
+	if (nr == NATIVE_NR(setpgid))
+		return native_syscall6(n, nr, (pid_t)READ_ONCE(slot->args[0]),
+				       (pid_t)READ_ONCE(slot->args[1]), 0, 0, 0, 0);
 	if (nr == NATIVE_NR(setsid))
 		return native_syscall6(n, NATIVE_NR(setsid), 0, 0, 0, 0, 0, 0);
 	if (nr == NATIVE_NR(pidfd_open)) {

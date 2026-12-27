@@ -1690,10 +1690,9 @@ static noinline void __init kernel_init_freeable(void)
 	kunit_run_all_tests();
 
 	wait_for_initramfs();
-#ifdef CONFIG_KW_NATIVE
-	if (!uk_native_only_enabled())
+#ifndef CONFIG_KW_NATIVE
+	console_on_rootfs();
 #endif
-		console_on_rootfs();
 
 	/*
 	 * check if there is an early userspace init.  If yes, let it do all
@@ -1709,8 +1708,10 @@ static noinline void __init kernel_init_freeable(void)
 		prepare_namespace();
 	}
 #ifdef CONFIG_KW_NATIVE
-	if (uk_native_only_enabled())
-		console_on_rootfs();
+	/* The selected root, whether initramfs or a mounted filesystem,
+	 * must supply /dev/console before userspace starts.
+	 */
+	console_on_rootfs();
 #endif
 
 	/*

@@ -141,6 +141,11 @@ bool uk_native_only_enabled(void)
 	return boot.flags & UK_BOOT_FLAG_NATIVE_ONLY;
 }
 
+bool uk_native_has_rootfs(void)
+{
+	return boot.flags & UK_BOOT_FLAG_NATIVE_ROOTFS;
+}
+
 const void *uk_boot_spec_data(size_t *size)
 {
 	if (!boot.boot_spec_gpa || !boot.boot_spec_size) {
@@ -151,6 +156,34 @@ const void *uk_boot_spec_data(size_t *size)
 	if (size)
 		*size = boot.boot_spec_size;
 	return uk_gpa_to_ptr(boot.boot_spec_gpa, boot.boot_spec_size);
+}
+
+/* Only the immutable boot record supplied by the host is authoritative.
+ * Neither the guest command line nor environment entries can grant access.
+ */
+const char *uk_boot_option(const char *key)
+{
+	size_t left, n = strlen(key);
+	const char *p = uk_boot_spec_data(&left);
+
+	while (p && left) {
+		size_t len = strnlen(p, left);
+
+		if (len == left)
+			break;
+		if (len > n && p[n] == '=' && !memcmp(p, key, n))
+			return p + n + 1;
+		p += len + 1;
+		left -= len + 1;
+	}
+	return NULL;
+}
+
+bool uk_poweroff_on_init_exit(void)
+{
+	const char *action = uk_boot_option("init_exit");
+
+	return action ? !strcmp(action, "poweroff") : uk_native_only_enabled();
 }
 
 s64 uk_host_file(struct uk_host_file_req *req)
