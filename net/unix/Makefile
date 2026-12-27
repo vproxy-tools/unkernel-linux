@@ -11,3 +11,7 @@ unix-$(CONFIG_BPF_SYSCALL) += unix_bpf.o
 
 obj-$(CONFIG_UNIX_DIAG)	+= unix_diag.o
 unix_diag-y		:= diag.o
+
+ifdef CONFIG_KW_NATIVE
+CFLAGS_af_unix.o += -I$(KW_INCLUDE)
+endif

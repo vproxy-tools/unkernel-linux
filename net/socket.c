@@ -2519,6 +2519,11 @@ int do_sock_getsockopt(struct socket *sock, bool compat, int level,
 		err = kwsock_getsockopt(sock, level, optname, optval, optlen);
 	} else
 #endif
+#ifdef CONFIG_KW_NATIVE
+	if (ops->family == AF_UNIX && ops->getsockopt_sockptr) {
+		err = ops->getsockopt_sockptr(sock, level, optname, optval, optlen);
+	} else
+#endif
 	if (level == SOL_SOCKET) {
 		err = sk_getsockopt(sock->sk, level, optname, optval, optlen);
 	} else if (ops->getsockopt_sockptr) {

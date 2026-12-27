@@ -40,6 +40,9 @@ struct unix_sock {
 	/* WARNING: sk has to be the first member */
 	struct sock		sk;
 	struct unix_address	*addr;
+#ifdef CONFIG_KW_NATIVE
+	struct kwunix		*kw;
+#endif
 	struct path		path;
 	struct mutex		iolock, bindlock;
 	struct sock		*peer;

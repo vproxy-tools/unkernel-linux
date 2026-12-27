@@ -988,10 +988,19 @@ static enum native_cat native_category(u32 nr)
 	return native_class[array_index_nospec(nr, ARRAY_SIZE(native_class))];
 }
 
+static bool native_open_call(unsigned int nr)
+{
+	return nr == NATIVE_NR(openat) || nr == NATIVE_NR(openat2) ||
+	       x86_call(nr, open) || x86_call(nr, creat);
+}
+
 static bool native_cancellable(const struct ukn_request *req)
 {
 	enum native_cat cat = native_category(req->nr);
 
+	/* A FIFO open can wait after the host has reserved a descriptor. */
+	if (native_open_call(req->nr))
+		return req->type == UKN_HOST_RESULT;
 	if (cat == NATIVE_CAT_SOCK) {
 		if (req->nr == NATIVE_NR(accept) || req->nr == NATIVE_NR(accept4))
 			return req->type == UKN_HOST_RESULT;
@@ -3373,8 +3382,7 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		return native_clone(n, req);
 	if (nr == NATIVE_NR(execve) || nr == NATIVE_NR(execveat))
 		return native_reexec_call(n, req, slot, nr);
-	if (nr == NATIVE_NR(openat) || nr == NATIVE_NR(openat2) ||
-	    x86_call(nr, open) || x86_call(nr, creat))
+	if (native_open_call(nr))
 		return native_open(n, req, slot);
 	if (nr == NATIVE_NR(close_range))
 		return native_close_range(n, req, slot);

@@ -1146,6 +1146,10 @@ err:
 	return ERR_PTR(err);
 }
 
+#ifdef CONFIG_KW_NATIVE
+#include "kwunix.h"
+#endif
+
 static int unix_create(struct net *net, struct socket *sock, int protocol,
 		       int kern)
 {
@@ -1181,6 +1185,20 @@ static int unix_create(struct net *net, struct socket *sock, int protocol,
 	if (IS_ERR(sk))
 		return PTR_ERR(sk);
 
+#ifdef CONFIG_KW_NATIVE
+	if (!kern && uk_host_file_enabled()) {
+		s64 token = kwipc_call(0, UK_IPC_SOCKET, sock->type, 0, NULL, 0);
+
+		if (token != -EOPNOTSUPP) {
+			int rc = kwunix_attach(sock, token, sock->ops);
+
+			if (rc)
+				unix_release(sock);
+			return rc;
+		}
+	}
+#endif
+
 	return 0;
 }
 
@@ -1191,6 +1209,13 @@ static int unix_release(struct socket *sock)
 	if (!sk)
 		return 0;
 
+#ifdef CONFIG_KW_NATIVE
+	if (unix_sk(sk)->kw) {
+		kwipc_close(&unix_sk(sk)->kw->ipc);
+		kfree(unix_sk(sk)->kw);
+		unix_sk(sk)->kw = NULL;
+	}
+#endif
 	sk->sk_prot->close(sk, 0);
 	unix_release_sock(sk, 0);
 	sock->sk = NULL;
@@ -1218,7 +1243,7 @@ static struct sock *unix_find_bsd(struct sockaddr_un *sunaddr, int addr_len,
 		if (err)
 			goto fail;
 	} else {
-		err = kern_path(sunaddr->sun_path, LOOKUP_FOLLOW, &path);
+		err = kern_path(sunaddr->sun_path, LOOKUP_FOLLOW | LOOKUP_KWFILE, &path);
 		if (err)
 			goto fail;
 
@@ -1376,7 +1401,7 @@ static int unix_bind_bsd(struct sock *sk, struct sockaddr_un *sunaddr,
 	 * Get the parent directory, calculate the hash for last
 	 * component.
 	 */
-	dentry = start_creating_path(AT_FDCWD, addr->name->sun_path, &parent, 0);
+	dentry = start_creating_path(AT_FDCWD, addr->name->sun_path, &parent, LOOKUP_KWFILE);
 	if (IS_ERR(dentry)) {
 		err = PTR_ERR(dentry);
 		goto out;
@@ -3303,7 +3328,8 @@ int uk_native_unix_ioctl(struct socket *sock, unsigned int cmd, int *value)
 
 	if (cmd != FIONREAD)
 		return -ENOIOCTLCMD;
-	amount = unix_inq_len(sock->sk);
+	amount = kwunix_host(sock) ? kwunix_call(kwunix(sock), UK_IPC_INQ, 0) :
+				     unix_inq_len(sock->sk);
 	if (amount < 0)
 		return amount;
 	*value = amount;
@@ -3317,6 +3343,14 @@ static int unix_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 	long amount = 0;
 	int err;
 
+#ifdef CONFIG_KW_NATIVE
+	if (kwunix_host(sock)) {
+		if (cmd != SIOCOUTQ && cmd != SIOCINQ)
+			return -ENOIOCTLCMD;
+		amount = kwunix_call(kwunix(sock), cmd == SIOCINQ ? UK_IPC_INQ : UK_IPC_OUTQ, 0);
+		return amount < 0 ? amount : put_user(amount, (int __user *)arg);
+	}
+#endif
 	switch (cmd) {
 	case SIOCOUTQ:
 		amount = unix_outq_len(sk);
@@ -3961,6 +3995,9 @@ static int __init af_unix_init(void)
 {
 	int i, rc = -1;
 
+#ifdef CONFIG_KW_NATIVE
+	kwunix_init();
+#endif
 	BUILD_BUG_ON(sizeof(struct unix_skb_parms) > sizeof_field(struct sk_buff, cb));
 
 	for (i = 0; i < UNIX_HASH_SIZE / 2; i++) {

@@ -3303,6 +3303,18 @@ struct dentry *kern_path_parent(const char *name, struct path *path)
 int kern_path(const char *name, unsigned int flags, struct path *path)
 {
 	CLASS(filename_kernel, filename)(name);
+#ifdef CONFIG_KW_NATIVE
+	if ((flags & LOOKUP_KWFILE) && !IS_ERR(filename)) {
+		int err = kwfile_route(AT_FDCWD, filename, false);
+
+		if (err)
+			return err;
+		filename->kw_links = true;
+		err = filename_lookup(AT_FDCWD, filename, flags & ~LOOKUP_KWFILE, path, NULL);
+		/* Host exports cannot hold Guest socket inodes. */
+		return err == 1 ? -ECONNREFUSED : err;
+	}
+#endif
 	return filename_lookup(AT_FDCWD, filename, flags, path, NULL);
 }
 EXPORT_SYMBOL(kern_path);
@@ -5393,6 +5405,18 @@ struct dentry *start_creating_path(int dfd, const char *pathname,
 				   struct path *path, unsigned int lookup_flags)
 {
 	CLASS(filename_kernel, filename)(pathname);
+#ifdef CONFIG_KW_NATIVE
+	if ((lookup_flags & LOOKUP_KWFILE) && !IS_ERR(filename)) {
+		struct dentry *dentry;
+		int err = kwfile_route(dfd, filename, false);
+
+		if (err)
+			return ERR_PTR(err);
+		filename->kw_links = true;
+		dentry = filename_create(dfd, filename, path, lookup_flags & ~LOOKUP_KWFILE);
+		return dentry ?: ERR_PTR(-EOPNOTSUPP);
+	}
+#endif
 	return filename_create(dfd, filename, path, lookup_flags);
 }
 EXPORT_SYMBOL(start_creating_path);
@@ -5586,6 +5610,14 @@ int filename_mknodat(int dfd, struct filename *name, umode_t mode,
 		return error;
 retry:
 	dentry = filename_create(dfd, name, &path, lookup_flags);
+#ifdef CONFIG_KW_NATIVE
+	if (!dentry) {
+		error = S_ISFIFO(mode) ? kwfile_mkfifo(name, mode) : -EOPNOTSUPP;
+		if (kwfile_retry(name, error))
+			goto retry;
+		return error;
+	}
+#endif
 	if (IS_ERR(dentry))
 		return PTR_ERR(dentry);
 
@@ -5628,7 +5660,7 @@ SYSCALL_DEFINE4(mknodat, int, dfd, const char __user *, filename, umode_t, mode,
 		unsigned int, dev)
 {
 	CLASS(filename, name)(filename);
-	int rc = kwfile_reject(dfd, name);
+	int rc = kwfile_route(dfd, name, false);
 
 	if (rc)
 		return rc;
@@ -5638,7 +5670,9 @@ SYSCALL_DEFINE4(mknodat, int, dfd, const char __user *, filename, umode_t, mode,
 SYSCALL_DEFINE3(mknod, const char __user *, filename, umode_t, mode, unsigned, dev)
 {
 	CLASS(filename, name)(filename);
-	return filename_mknodat(AT_FDCWD, name, mode, dev);
+	int rc = kwfile_route(AT_FDCWD, name, false);
+
+	return rc ?: filename_mknodat(AT_FDCWD, name, mode, dev);
 }
 
 /**

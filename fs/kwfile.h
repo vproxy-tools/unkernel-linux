@@ -45,6 +45,7 @@ long kwfile_getcwd_kernel(char *buf, unsigned long size, struct file *dir,
 			  const char *prefix);
 int kwfile_route(int dfd, struct filename *name, bool in_root);
 int kwfile_symlink(struct filename *name, const char *text);
+int kwfile_mkfifo(struct filename *name, umode_t mode);
 int kwfile_mkdir(struct filename *name, umode_t mode);
 int kwfile_unlink(struct filename *name, int flags);
 int kwfile_rename(struct filename *old, struct filename *new, unsigned int flags);

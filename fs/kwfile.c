@@ -12,6 +12,7 @@
 #include <linux/hashtable.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/kwipc.h>
 #include <linux/module.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
@@ -106,6 +107,75 @@ static void kwfile_deliver(const struct uk_file_record *record)
 	kwfile_put(w);
 }
 
+/* Socket and FIFO events use the file IRQ. Only the guest owns wait
+ * queues, signal delivery and timeouts. Never sleep in a host callback.
+ */
+static DEFINE_HASHTABLE(kwipc_active, 6);
+static DEFINE_SPINLOCK(kwipc_lock);
+static atomic_t kwipc_count = ATOMIC_INIT(0);
+
+void kwipc_publish(struct kwipc *ipc, u64 token, wait_queue_head_t *wait)
+{
+	ipc->token = token;
+	ipc->wait = wait;
+	spin_lock(&kwipc_lock);
+	hash_add(kwipc_active, &ipc->link, token);
+	atomic_inc(&kwipc_count);
+	spin_unlock(&kwipc_lock);
+}
+
+void kwipc_close(struct kwipc *ipc)
+{
+	if (!ipc->token)
+		return;
+	spin_lock(&kwipc_lock);
+	hash_del(&ipc->link);
+	atomic_dec(&kwipc_count);
+	spin_unlock(&kwipc_lock);
+	kwipc_call(ipc->token, UK_IPC_CLOSE, 0, 0, NULL, 0);
+	ipc->token = 0;
+}
+
+static void kwipc_wake(void)
+{
+	u64 keys[32];
+	struct kwipc *ipc;
+	int n;
+
+	if (!atomic_read(&kwipc_count))
+		return;
+	do {
+		n = kwipc_call(0, UK_IPC_DRAIN, 0, 0, keys, sizeof(keys));
+		if (n <= 0 || n > ARRAY_SIZE(keys))
+			return;
+		spin_lock(&kwipc_lock);
+		for (int i = 0; i < n; i++) {
+			hash_for_each_possible(kwipc_active, ipc, link, keys[i]) {
+				if (ipc->token == keys[i]) {
+					wake_up_interruptible_all(ipc->wait);
+					break;
+				}
+			}
+		}
+		spin_unlock(&kwipc_lock);
+		cond_resched();
+	} while (n == ARRAY_SIZE(keys));
+}
+
+int kwipc_wait(struct kwipc *ipc, __poll_t mask, long *timeout)
+{
+	long left;
+
+	if (!*timeout)
+		return -EAGAIN;
+	left = wait_event_interruptible_timeout(*ipc->wait,
+		kwipc_poll(ipc) & (mask | EPOLLERR | EPOLLHUP), *timeout);
+	if (left < 0)
+		return left;
+	*timeout = left;
+	return left ? 0 : -EAGAIN;
+}
+
 /* One consumer, bounded batches. Never take an open file description's
  * offset or directory lock from this work item.
  */
@@ -115,6 +185,7 @@ static void kwfile_process(struct work_struct *work)
 	u32 head = READ_ONCE(state->head);
 	u32 tail = uk_ring_tail(state);
 
+	kwipc_wake();
 	if (WARN_ON_ONCE(tail - head > UK_RING_CAPACITY))
 		return;
 	while (head != tail) {
@@ -208,6 +279,8 @@ unpublish:
 }
 
 struct kwfile {
+	struct kwipc fifo;
+	wait_queue_head_t fifo_wait;
 	struct path root;
 	bool writer, at_root, read_only, typed_links, native_exec;
 	struct file *source;	/* execveat(AT_EMPTY_PATH) borrows its token */
@@ -218,6 +291,7 @@ struct kwfile {
 	bool pos_unknown;
 };
 
+static const struct file_operations kwfifo_ops;
 static const struct file_operations kwfile_ops;
 static int kwfile_modify(struct uk_host_file_req *req, struct filename *name,
 			 struct file *file);
@@ -227,7 +301,8 @@ static const struct file_operations kwfile_dir_ops;
 
 bool kwfile_is_host(struct file *file)
 {
-	return file->f_op == &kwfile_ops || file->f_op == &kwfile_dir_ops;
+	return file->f_op == &kwfile_ops || file->f_op == &kwfile_dir_ops ||
+	       file->f_op == &kwfifo_ops;
 }
 
 static u64 kwfile_token(struct file *file)
@@ -383,6 +458,7 @@ static void kwfile_free(struct kwfile *kf)
 		.target[0].token = kf->token,
 	};
 
+	kwipc_close(&kf->fifo);
 	kwfile_discard_batch(kf);
 	if (kf->source) {
 		fput(kf->source);
@@ -552,7 +628,8 @@ static int kwfile_fill_stat(struct kstat *stat, const struct uk_file_stat *s)
 	static_assert(UK_FILE_STAT_BTIME == STATX_BTIME);
 	memset(stat, 0, sizeof(*stat));
 	if ((s->mask & ~STATX_BTIME) != STATX_BASIC_STATS ||
-	    (!S_ISREG(s->mode) && !S_ISDIR(s->mode) && !S_ISLNK(s->mode)))
+	    (!S_ISREG(s->mode) && !S_ISDIR(s->mode) && !S_ISLNK(s->mode) &&
+	     !S_ISSOCK(s->mode) && !S_ISFIFO(s->mode)))
 		return -EIO;
 	if (s->mode > U16_MAX || s->size > MAX_LFS_FILESIZE || s->blocks > S64_MAX ||
 	    s->blksize > INT_MAX || s->atime_nsec >= NSEC_PER_SEC ||
@@ -623,6 +700,15 @@ int kwfile_fionread(struct file *file, int *value)
 	struct kstat st;
 	int rc;
 
+	if (file->f_op == &kwfifo_ops) {
+		struct kwfile *kf = file->private_data;
+
+		rc = kwipc_call(kf->fifo.token, UK_IPC_INQ, 0, 0, NULL, 0);
+		if (rc < 0)
+			return rc;
+		*value = rc;
+		return 0;
+	}
 	if (file->f_op != &kwfile_ops)
 		return -ENOTTY;
 	rc = kwfile_stat(NULL, file, 0, &st);
@@ -1378,6 +1464,82 @@ static int kwfile_mmap_prepare(struct vm_area_desc *desc)
 	return generic_file_mmap_prepare(desc);
 }
 
+/* Linux FIFO open handshakes must not occupy a file worker. The host
+ * opens O_NONBLOCK and tee() probes a new reader without consuming data.
+ */
+static int kwfifo_attach(struct kwfile *kf, int flags)
+{
+	s64 token = kwipc_call(kf->token, UK_IPC_FIFO, 0, 0, NULL, 0);
+	int rc;
+
+	if (token < 0)
+		return token;
+	init_waitqueue_head(&kf->fifo_wait);
+	kwipc_publish(&kf->fifo, token, &kf->fifo_wait);
+	if ((flags & (O_ACCMODE | O_NONBLOCK | O_PATH)) != O_RDONLY)
+		return 0;
+	for (;;) {
+		rc = kwipc_call(token, UK_IPC_WRITER, 0, 0, NULL, 0);
+		if (rc)
+			return rc < 0 ? rc : 0;
+		schedule_timeout_interruptible(1);
+		if (signal_pending(current))
+			return -ERESTARTSYS;
+	}
+}
+
+static __poll_t kwfifo_poll(struct file *file, poll_table *pt)
+{
+	struct kwfile *kf = file->private_data;
+
+	poll_wait(file, &kf->fifo_wait, pt);
+	return kwipc_poll(&kf->fifo);
+}
+
+static ssize_t kwfifo_io(struct kiocb *iocb, struct iov_iter *iter)
+{
+	struct file *file = iocb->ki_filp;
+	struct kwfile *kf = file->private_data;
+	bool write = iov_iter_rw(iter) == WRITE;
+	size_t len = min_t(size_t, iov_iter_count(iter), 65536);
+	long timeo = file->f_flags & O_NONBLOCK ? 0 : MAX_SCHEDULE_TIMEOUT;
+	char *buf __free(kfree) = NULL;
+	ssize_t rc;
+
+	if (!len)
+		return 0;
+	buf = kmalloc(len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	if (write && !copy_from_iter_full(buf, len, iter))
+		return -EFAULT;
+	for (;;) {
+		rc = kwipc_call(kf->fifo.token, write ? UK_IPC_SEND : UK_IPC_RECV,
+				 0, 0, buf, len);
+		if (rc != -EAGAIN)
+			break;
+		rc = kwipc_wait(&kf->fifo, write ? EPOLLOUT : EPOLLIN, &timeo);
+		if (rc)
+			break;
+	}
+	if (rc == -EPIPE)
+		send_sig(SIGPIPE, current, 0);
+	if (write)
+		iov_iter_revert(iter, len - max_t(ssize_t, rc, 0));
+	else if (rc > 0)
+		rc = copy_to_iter(buf, rc, iter) ?: -EFAULT;
+	return rc;
+}
+
+static const struct file_operations kwfifo_ops = {
+	.release = kwfile_release,
+	.read_iter = kwfifo_io,
+	.write_iter = kwfifo_io,
+	.poll = kwfifo_poll,
+	.splice_read = copy_splice_read,
+	.splice_write = iter_file_splice_write,
+};
+
 static const struct file_operations kwfile_ops = {
 	.mmap_prepare = kwfile_mmap_prepare,
 	.release = kwfile_release,
@@ -1446,7 +1608,7 @@ static struct inode *kwfile_reg_inode(struct super_block *sb, u64 token)
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
 	if (inode_state_read_once(inode) & I_NEW) {
-		inode->i_mode = S_IFREG | (st.mode & 0777);
+		inode->i_mode = st.mode;
 		inode->i_uid = st.uid;
 		inode->i_gid = st.gid;
 		i_size_write(inode, st.size);
@@ -1537,12 +1699,21 @@ static struct file *kwfile_acquire(struct uk_host_file_req *req, int flags,
 		rc = PTR_ERR(file);
 		goto fail;
 	}
-	if (reply.flags & UK_FILE_DIRECTORY)
+	if (S_ISFIFO(file_inode(file)->i_mode)) {
+		rc = kwfifo_attach(kf, flags);
+		if (rc) {
+			fput(file);
+			return ERR_PTR(rc);
+		}
+		replace_fops(file, &kwfifo_ops);
+		stream_open(file_inode(file), file);
+	} else if (reply.flags & UK_FILE_DIRECTORY)
 		replace_fops(file, &kwfile_dir_ops);
 	else
 		file->f_mode |= FMODE_PREAD | FMODE_PWRITE;
 	file->f_flags = flags & ~(O_CLOEXEC | O_CREAT | O_TRUNC | O_EXCL | O_NOCTTY);
-	file->f_mode |= FMODE_ATOMIC_POS;
+	if (!(file->f_mode & FMODE_STREAM))
+		file->f_mode |= FMODE_ATOMIC_POS;
 	file->f_iocb_flags = iocb_flags(file);
 	return file;
 fail:
@@ -1731,6 +1902,54 @@ static void kwfile_creation(struct uk_host_file_req *req, umode_t mode)
 	req->mode = mode & S_IALLUGO & ~current_umask();
 	req->uid = from_kuid(&init_user_ns, current_fsuid());
 	req->gid = from_kgid(&init_user_ns, current_fsgid());
+}
+
+/* Route with the caller's cwd, symlinks, and nested guest mounts.
+ * The original UNIX operations perform their own VFS lookup for local
+ * addresses, including the missing final component of a bind.
+ */
+int kwipc_address(struct filename *name, bool bind)
+{
+	struct path path;
+	int rc = kwfile_route(AT_FDCWD, name, false);
+
+	if (rc)
+		return rc;
+	name->kw_links = true;
+	rc = filename_lookup(AT_FDCWD, name, bind ? 0 : LOOKUP_FOLLOW, &path, NULL);
+	if (!rc)
+		path_put(&path);
+	if (bind && rc == -ENOENT)
+		return 0;
+	return rc;
+}
+
+int kwipc_path(struct filename *name, struct uk_host_file_req *req)
+{
+	bool create = req->op == UK_IPC_BIND || req->op == UK_IPC_MKFIFO;
+	int rc = create ? kwfile_parent_write(name) : kwfile_permission(name, NULL, 0, MAY_WRITE);
+
+	if (rc)
+		return rc;
+	if (create) {
+		rc = mnt_want_write(name->kw_root.mnt);
+		if (rc)
+			return rc;
+		kwfile_creation(req, req->mode);
+	}
+	kwfile_target(req->target, name, NULL);
+	req->action = UK_FILE_IPC;
+	rc = uk_host_file(req);
+	if (create)
+		mnt_drop_write(name->kw_root.mnt);
+	return rc;
+}
+
+int kwfile_mkfifo(struct filename *name, umode_t mode)
+{
+	struct uk_host_file_req req = { .op = UK_IPC_MKFIFO, .mode = mode };
+
+	return kwipc_path(name, &req);
 }
 
 /* A typed link needs a guest lookup. Pin the actual link parent for both
@@ -1951,7 +2170,17 @@ static struct file *kwfile_open(struct filename *name, const struct open_how *ho
 		if (rc)
 			return ERR_PTR(rc);
 	}
-	file = kwfile_acquire(&req, flags, name->kw_root.mnt, label);
+	for (;;) {
+		file = kwfile_acquire(&req, flags, name->kw_root.mnt, label);
+		if (!IS_ERR(file) || PTR_ERR(file) != -ENXIO ||
+		    (flags & (O_NONBLOCK | O_ACCMODE)) != O_WRONLY)
+			break;
+		schedule_timeout_interruptible(1);
+		if (signal_pending(current)) {
+			file = ERR_PTR(-ERESTARTSYS);
+			break;
+		}
+	}
 	if (IS_ERR(file)) {
 		if (writer)
 			mnt_drop_write(name->kw_root.mnt);
