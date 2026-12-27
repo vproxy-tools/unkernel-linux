@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
-
-# unkernel presents the arm64 Linux syscall ABI to user mode
-# (arch/arm64/kernel/Makefile.syscalls; arm64's syscall_64.tbl is
-# scripts/syscall.tbl).
+# Header generation runs before include/config/auto.conf is available.
+ifeq ($(KW_NATIVE):$(KWEMU),x86_64:)
+syscalltbl := $(srctree)/arch/x86/entry/syscalls/syscall_64.tbl
+else
 syscall_abis_64 += renameat rlimit memfd_secret
+endif

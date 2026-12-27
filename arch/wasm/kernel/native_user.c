@@ -57,6 +57,8 @@
 #include <asm/native.h>
 #include <asm/termios.h>
 #include <asm/unistd.h>
+#include <asm/syscall.h>
+#include <linux/nospec.h>
 #include "../../../fs/kwfile.h"
 #include <uk_native.h>
 #include <uk_native_kernel.h>
@@ -66,8 +68,17 @@
 
 #ifdef __aarch64__
 #define NATIVE_APP_ARCH UKN_AARCH64
+#define NATIVE_NR(name) __NR_##name
+#define x86_call(nr, name) false
 #else
 #define NATIVE_APP_ARCH UKN_X86_64
+#ifdef CONFIG_KW_X64_ABI
+#define NATIVE_NR(name) __NR_##name
+#else
+#include "native_unistd.h"
+#define NATIVE_NR(name) __NR_native_##name
+#endif
+#define x86_call(nr, name) ((nr) == NATIVE_NR(name))
 #endif
 
 /* A private metadata page follows each thread's payload for its guest iovec. */
@@ -802,304 +813,194 @@ enum native_cat {
 	NATIVE_CAT_MMAP,
 };
 
-struct native_decoded {
-	int nr;
-	enum native_cat cat;
+/* Only forwarded calls are admitted. Never index the emulated table
+ * with a native syscall number, even on a mixed-mode VM.
+ */
+static const u8 native_class[NATIVE_NR(syscalls)] = {
+	[NATIVE_NR(mmap)] = NATIVE_CAT_MMAP,
+	[NATIVE_NR(read)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(write)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(close)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(fstat)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(lseek)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(ioctl)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(pread64)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(pwrite64)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(readv)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(writev)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(dup)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(sendfile)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(clone)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(execve)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(kill)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(uname)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getrlimit)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setrlimit)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(prlimit64)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(fcntl)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(fsync)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(fdatasync)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(ftruncate)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(openat)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getdents64)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(splice)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(dup3)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(preadv)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(pwritev)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(memfd_create)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(execveat)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(copy_file_range)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(preadv2)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(pwritev2)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(pidfd_open)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(clone3)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(close_range)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getuid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getgid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(geteuid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getegid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getppid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getpgid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getsid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setuid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setgid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setsid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setreuid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setregid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(getgroups)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setgroups)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setresuid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(setresgid)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(prctl)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(sync)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(mount)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(reboot)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(sethostname)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(unshare)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(openat2)] = NATIVE_CAT_CORE,
+#ifdef __x86_64__
+	[NATIVE_NR(open)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(dup2)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(fork)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(vfork)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(creat)] = NATIVE_CAT_CORE,
+#endif
+	[NATIVE_NR(umount2)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(newfstatat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(faccessat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(truncate)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(getcwd)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(chdir)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(fchdir)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(renameat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(mkdirat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(unlinkat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(linkat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(symlinkat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(readlinkat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(fchmodat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(fchmod)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(fchownat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(fchown)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(umask)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(mknodat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(statfs)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(fstatfs)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(utimensat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(renameat2)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(statx)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(faccessat2)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(fchmodat2)] = NATIVE_CAT_PATH,
+#ifdef __x86_64__
+	[NATIVE_NR(stat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(lstat)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(access)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(rename)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(mkdir)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(rmdir)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(unlink)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(link)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(symlink)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(readlink)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(chmod)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(chown)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(lchown)] = NATIVE_CAT_PATH,
+	[NATIVE_NR(mknod)] = NATIVE_CAT_PATH,
+#endif
+	[NATIVE_NR(ppoll)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(pselect6)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(epoll_create1)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(eventfd2)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(epoll_ctl)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(epoll_pwait)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(epoll_pwait2)] = NATIVE_CAT_WAIT,
+#ifdef __x86_64__
+	[NATIVE_NR(poll)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(select)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(epoll_create)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(eventfd)] = NATIVE_CAT_WAIT,
+	[NATIVE_NR(epoll_wait)] = NATIVE_CAT_WAIT,
+#endif
+#ifdef CONFIG_NET
+	[NATIVE_NR(pipe2)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(socket)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(connect)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(accept)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(sendto)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(recvfrom)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(sendmsg)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(recvmsg)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(shutdown)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(bind)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(listen)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(getsockname)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(getpeername)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(socketpair)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(setsockopt)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(getsockopt)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(accept4)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(recvmmsg)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(sendmmsg)] = NATIVE_CAT_SOCK,
+	[NATIVE_NR(setns)] = NATIVE_CAT_SOCK,
+#ifdef __x86_64__
+	[NATIVE_NR(pipe)] = NATIVE_CAT_SOCK,
+#endif
+#endif
 };
 
-/* Single ABI decoding table mapping Host raw syscall numbers to canonical
- * Guest asm-generic/arm64 syscall numbers and handler category (15.17).
- */
-static struct native_decoded native_decode(u32 raw_nr)
+static enum native_cat native_category(u32 nr)
 {
-#ifdef __aarch64__
-	switch (raw_nr) {
-	case __NR_mmap:
-		return (struct native_decoded){ __NR_mmap, NATIVE_CAT_MMAP };
-	case __NR_read:
-	case __NR_write:
-	case __NR_close:
-	case __NR_readv:
-	case __NR_writev:
-	case __NR_preadv:
-	case __NR_pwritev:
-	case __NR_preadv2:
-	case __NR_pwritev2:
-	case __NR_openat:
-	case __NR_openat2:
-	case __NR_close_range:
-	case __NR_copy_file_range:
-	case __NR_sendfile:
-	case __NR_splice:
-	case __NR_dup:
-	case __NR_dup3:
-	case __NR_lseek:
-	case __NR_pread64:
-	case __NR_pwrite64:
-	case __NR_getdents64:
-	case __NR_fsync:
-	case __NR_fdatasync:
-	case __NR_ftruncate:
-	case __NR_fstat:
-	case __NR_ioctl:
-	case __NR_fcntl:
-	case __NR_execve:
-	case __NR_execveat:
-	case __NR_kill:
-	case __NR_getppid:
-	case __NR_getpgid:
-	case __NR_getsid:
-	case __NR_clone:
-	case __NR_clone3:
-	case __NR_uname:
-	case __NR_prctl:
-	case __NR_getrlimit:
-	case __NR_setrlimit:
-	case __NR_prlimit64:
-	case __NR_getuid:
-	case __NR_geteuid:
-	case __NR_getgid:
-	case __NR_getegid:
-	case __NR_setgroups:
-	case __NR_getgroups:
-	case __NR_setuid:
-	case __NR_setgid:
-	case __NR_setreuid:
-	case __NR_setregid:
-	case __NR_setresuid:
-	case __NR_setresgid:
-	case __NR_setsid:
-	case __NR_sethostname:
-	case __NR_mount:
-	case __NR_reboot:
-	case __NR_sync:
-	case __NR_unshare:
-	case __NR_pidfd_open:
-	case __NR_memfd_create:
-		return (struct native_decoded){ raw_nr, NATIVE_CAT_CORE };
-	case __NR_umount2:
-		return (struct native_decoded){ raw_nr, NATIVE_CAT_PATH };
-	case __NR_getcwd:
-	case __NR_statfs:
-	case __NR_fstatfs:
-	case __NR_truncate:
-	case __NR_chdir:
-	case __NR_fchdir:
-	case __NR_fchmod:
-	case __NR_fchmodat:
-	case __NR_fchmodat2:
-	case __NR_fchownat:
-	case __NR_fchown:
-	case __NR_faccessat:
-	case __NR_faccessat2:
-	case __NR_mkdirat:
-	case __NR_mknodat:
-	case __NR_unlinkat:
-	case __NR_symlinkat:
-	case __NR_linkat:
-	case __NR_renameat:
-	case __NR_renameat2:
-	case __NR_readlinkat:
-	case __NR_newfstatat:
-	case __NR_utimensat:
-	case __NR_umask:
-	case __NR_statx:
-		return (struct native_decoded){ raw_nr, NATIVE_CAT_PATH };
-	case __NR_pselect6:
-	case __NR_ppoll:
-	case __NR_eventfd2:
-	case __NR_epoll_create1:
-	case __NR_epoll_ctl:
-	case __NR_epoll_pwait2:
-		return (struct native_decoded){ raw_nr, NATIVE_CAT_WAIT };
-	case __NR_epoll_pwait:
-		return (struct native_decoded){ __NR_epoll_pwait2, NATIVE_CAT_WAIT };
-#ifdef CONFIG_NET
-	case __NR_pipe2:
-	case __NR_accept4:
-	case __NR_setns:
-	case __NR_sendmmsg:
-	case __NR_recvmmsg:
-	case __NR_socket ... __NR_recvmsg:
-		return (struct native_decoded){ raw_nr, NATIVE_CAT_SOCK };
-#endif
-	}
-#else
-	switch (raw_nr) {
-	case 9:   return (struct native_decoded){ __NR_mmap, NATIVE_CAT_MMAP };
-	/* Core syscalls */
-	case 0:   return (struct native_decoded){ __NR_read, NATIVE_CAT_CORE };
-	case 1:   return (struct native_decoded){ __NR_write, NATIVE_CAT_CORE };
-	case 2:   return (struct native_decoded){ __NR_openat, NATIVE_CAT_CORE };
-	case 3:   return (struct native_decoded){ __NR_close, NATIVE_CAT_CORE };
-	case 5:   return (struct native_decoded){ __NR_fstat, NATIVE_CAT_CORE };
-	case 8:   return (struct native_decoded){ __NR_lseek, NATIVE_CAT_CORE };
-	case 16:  return (struct native_decoded){ __NR_ioctl, NATIVE_CAT_CORE };
-	case 17:  return (struct native_decoded){ __NR_pread64, NATIVE_CAT_CORE };
-	case 18:  return (struct native_decoded){ __NR_pwrite64, NATIVE_CAT_CORE };
-	case 19:  return (struct native_decoded){ __NR_readv, NATIVE_CAT_CORE };
-	case 20:  return (struct native_decoded){ __NR_writev, NATIVE_CAT_CORE };
-	case 32:  return (struct native_decoded){ __NR_dup, NATIVE_CAT_CORE };
-	case 33:  return (struct native_decoded){ __NR_dup3, NATIVE_CAT_CORE };
-	case 40:  return (struct native_decoded){ __NR_sendfile, NATIVE_CAT_CORE };
-	case 56:
-	case 57:
-	case 58:  return (struct native_decoded){ __NR_clone, NATIVE_CAT_CORE };
-	case 59:  return (struct native_decoded){ __NR_execve, NATIVE_CAT_CORE };
-	case 62:  return (struct native_decoded){ __NR_kill, NATIVE_CAT_CORE };
-	case 63:  return (struct native_decoded){ __NR_uname, NATIVE_CAT_CORE };
-	case 97:  return (struct native_decoded){ __NR_getrlimit, NATIVE_CAT_CORE };
-	case 160: return (struct native_decoded){ __NR_setrlimit, NATIVE_CAT_CORE };
-	case 302: return (struct native_decoded){ __NR_prlimit64, NATIVE_CAT_CORE };
-	case 72:  return (struct native_decoded){ __NR_fcntl, NATIVE_CAT_CORE };
-	case 74:  return (struct native_decoded){ __NR_fsync, NATIVE_CAT_CORE };
-	case 75:  return (struct native_decoded){ __NR_fdatasync, NATIVE_CAT_CORE };
-	case 77:  return (struct native_decoded){ __NR_ftruncate, NATIVE_CAT_CORE };
-	case 85:
-	case 257: return (struct native_decoded){ __NR_openat, NATIVE_CAT_CORE };
-	case 217: return (struct native_decoded){ __NR_getdents64, NATIVE_CAT_CORE };
-	case 275: return (struct native_decoded){ __NR_splice, NATIVE_CAT_CORE };
-	case 292: return (struct native_decoded){ __NR_dup3, NATIVE_CAT_CORE };
-	case 295: return (struct native_decoded){ __NR_preadv, NATIVE_CAT_CORE };
-	case 296: return (struct native_decoded){ __NR_pwritev, NATIVE_CAT_CORE };
-	case 319: return (struct native_decoded){ __NR_memfd_create, NATIVE_CAT_CORE };
-	case 322: return (struct native_decoded){ __NR_execveat, NATIVE_CAT_CORE };
-	case 326: return (struct native_decoded){ __NR_copy_file_range, NATIVE_CAT_CORE };
-	case 327: return (struct native_decoded){ __NR_preadv2, NATIVE_CAT_CORE };
-	case 328: return (struct native_decoded){ __NR_pwritev2, NATIVE_CAT_CORE };
-	case 434: return (struct native_decoded){ __NR_pidfd_open, NATIVE_CAT_CORE };
-	case 435: return (struct native_decoded){ __NR_clone3, NATIVE_CAT_CORE };
-	case 436: return (struct native_decoded){ __NR_close_range, NATIVE_CAT_CORE };
-	case 102: return (struct native_decoded){ __NR_getuid, NATIVE_CAT_CORE };
-	case 104: return (struct native_decoded){ __NR_getgid, NATIVE_CAT_CORE };
-	case 107: return (struct native_decoded){ __NR_geteuid, NATIVE_CAT_CORE };
-	case 108: return (struct native_decoded){ __NR_getegid, NATIVE_CAT_CORE };
-	case 110: return (struct native_decoded){ __NR_getppid, NATIVE_CAT_CORE };
-	case 121: return (struct native_decoded){ __NR_getpgid, NATIVE_CAT_CORE };
-	case 124: return (struct native_decoded){ __NR_getsid, NATIVE_CAT_CORE };
-	case 105: return (struct native_decoded){ __NR_setuid, NATIVE_CAT_CORE };
-	case 106: return (struct native_decoded){ __NR_setgid, NATIVE_CAT_CORE };
-	case 112: return (struct native_decoded){ __NR_setsid, NATIVE_CAT_CORE };
-	case 113: return (struct native_decoded){ __NR_setreuid, NATIVE_CAT_CORE };
-	case 114: return (struct native_decoded){ __NR_setregid, NATIVE_CAT_CORE };
-	case 115: return (struct native_decoded){ __NR_getgroups, NATIVE_CAT_CORE };
-	case 116: return (struct native_decoded){ __NR_setgroups, NATIVE_CAT_CORE };
-	case 117: return (struct native_decoded){ __NR_setresuid, NATIVE_CAT_CORE };
-	case 119: return (struct native_decoded){ __NR_setresgid, NATIVE_CAT_CORE };
-	case 157: return (struct native_decoded){ __NR_prctl, NATIVE_CAT_CORE };
-	case 162: return (struct native_decoded){ __NR_sync, NATIVE_CAT_CORE };
-	case 165: return (struct native_decoded){ __NR_mount, NATIVE_CAT_CORE };
-	case 166: return (struct native_decoded){ __NR_umount2, NATIVE_CAT_PATH };
-	case 169: return (struct native_decoded){ __NR_reboot, NATIVE_CAT_CORE };
-	case 170: return (struct native_decoded){ __NR_sethostname, NATIVE_CAT_CORE };
-	case 272: return (struct native_decoded){ __NR_unshare, NATIVE_CAT_CORE };
-	case 437: return (struct native_decoded){ __NR_openat2, NATIVE_CAT_CORE };
-	/* Path & stat syscalls */
-	case 4:
-	case 6:
-	case 262: return (struct native_decoded){ __NR_newfstatat, NATIVE_CAT_PATH };
-	case 21:
-	case 269: return (struct native_decoded){ __NR_faccessat, NATIVE_CAT_PATH };
-	case 76:  return (struct native_decoded){ __NR_truncate, NATIVE_CAT_PATH };
-	case 79:  return (struct native_decoded){ __NR_getcwd, NATIVE_CAT_PATH };
-	case 80:  return (struct native_decoded){ __NR_chdir, NATIVE_CAT_PATH };
-	case 81:  return (struct native_decoded){ __NR_fchdir, NATIVE_CAT_PATH };
-	case 82:
-	case 264: return (struct native_decoded){ __NR_renameat, NATIVE_CAT_PATH };
-	case 83:
-	case 258: return (struct native_decoded){ __NR_mkdirat, NATIVE_CAT_PATH };
-	case 84:
-	case 87:
-	case 263: return (struct native_decoded){ __NR_unlinkat, NATIVE_CAT_PATH };
-	case 86:
-	case 265: return (struct native_decoded){ __NR_linkat, NATIVE_CAT_PATH };
-	case 88:
-	case 266: return (struct native_decoded){ __NR_symlinkat, NATIVE_CAT_PATH };
-	case 89:
-	case 267: return (struct native_decoded){ __NR_readlinkat, NATIVE_CAT_PATH };
-	case 90:
-	case 268: return (struct native_decoded){ __NR_fchmodat, NATIVE_CAT_PATH };
-	case 91:  return (struct native_decoded){ __NR_fchmod, NATIVE_CAT_PATH };
-	case 92:
-	case 94:
-	case 260: return (struct native_decoded){ __NR_fchownat, NATIVE_CAT_PATH };
-	case 93:  return (struct native_decoded){ __NR_fchown, NATIVE_CAT_PATH };
-	case 95:  return (struct native_decoded){ __NR_umask, NATIVE_CAT_PATH };
-	case 133:
-	case 259: return (struct native_decoded){ __NR_mknodat, NATIVE_CAT_PATH };
-	case 137: return (struct native_decoded){ __NR_statfs, NATIVE_CAT_PATH };
-	case 138: return (struct native_decoded){ __NR_fstatfs, NATIVE_CAT_PATH };
-	case 280: return (struct native_decoded){ __NR_utimensat, NATIVE_CAT_PATH };
-	case 316: return (struct native_decoded){ __NR_renameat2, NATIVE_CAT_PATH };
-	case 332: return (struct native_decoded){ __NR_statx, NATIVE_CAT_PATH };
-	case 439: return (struct native_decoded){ __NR_faccessat2, NATIVE_CAT_PATH };
-	case 452: return (struct native_decoded){ __NR_fchmodat2, NATIVE_CAT_PATH };
-	/* Wait syscalls */
-	case 7:
-	case 271: return (struct native_decoded){ __NR_ppoll, NATIVE_CAT_WAIT };
-	case 23:
-	case 270: return (struct native_decoded){ __NR_pselect6, NATIVE_CAT_WAIT };
-	case 213:
-	case 291: return (struct native_decoded){ __NR_epoll_create1, NATIVE_CAT_WAIT };
-	case 284:
-	case 290: return (struct native_decoded){ __NR_eventfd2, NATIVE_CAT_WAIT };
-	case 233: return (struct native_decoded){ __NR_epoll_ctl, NATIVE_CAT_WAIT };
-	case 232:
-	case 281:
-	case 441: return (struct native_decoded){ __NR_epoll_pwait2, NATIVE_CAT_WAIT };
-#ifdef CONFIG_NET
-	/* Socket & pipe syscalls */
-	case 22:
-	case 293: return (struct native_decoded){ __NR_pipe2, NATIVE_CAT_SOCK };
-	case 41:  return (struct native_decoded){ __NR_socket, NATIVE_CAT_SOCK };
-	case 42:  return (struct native_decoded){ __NR_connect, NATIVE_CAT_SOCK };
-	case 43:  return (struct native_decoded){ __NR_accept, NATIVE_CAT_SOCK };
-	case 44:  return (struct native_decoded){ __NR_sendto, NATIVE_CAT_SOCK };
-	case 45:  return (struct native_decoded){ __NR_recvfrom, NATIVE_CAT_SOCK };
-	case 46:  return (struct native_decoded){ __NR_sendmsg, NATIVE_CAT_SOCK };
-	case 47:  return (struct native_decoded){ __NR_recvmsg, NATIVE_CAT_SOCK };
-	case 48:  return (struct native_decoded){ __NR_shutdown, NATIVE_CAT_SOCK };
-	case 49:  return (struct native_decoded){ __NR_bind, NATIVE_CAT_SOCK };
-	case 50:  return (struct native_decoded){ __NR_listen, NATIVE_CAT_SOCK };
-	case 51:  return (struct native_decoded){ __NR_getsockname, NATIVE_CAT_SOCK };
-	case 52:  return (struct native_decoded){ __NR_getpeername, NATIVE_CAT_SOCK };
-	case 53:  return (struct native_decoded){ __NR_socketpair, NATIVE_CAT_SOCK };
-	case 54:  return (struct native_decoded){ __NR_setsockopt, NATIVE_CAT_SOCK };
-	case 55:  return (struct native_decoded){ __NR_getsockopt, NATIVE_CAT_SOCK };
-	case 288: return (struct native_decoded){ __NR_accept4, NATIVE_CAT_SOCK };
-	case 299: return (struct native_decoded){ __NR_recvmmsg, NATIVE_CAT_SOCK };
-	case 307: return (struct native_decoded){ __NR_sendmmsg, NATIVE_CAT_SOCK };
-	case 308: return (struct native_decoded){ __NR_setns, NATIVE_CAT_SOCK };
-#endif
-	}
-#endif
-	return (struct native_decoded){ -ENOSYS, NATIVE_CAT_NONE };
+	if (nr >= ARRAY_SIZE(native_class))
+		return NATIVE_CAT_NONE;
+	return native_class[array_index_nospec(nr, ARRAY_SIZE(native_class))];
 }
 
 static bool native_cancellable(const struct ukn_request *req)
 {
-	struct native_decoded dec = native_decode(req->nr);
+	enum native_cat cat = native_category(req->nr);
 
-	if (dec.cat == NATIVE_CAT_SOCK) {
-		if (dec.nr == __NR_accept || dec.nr == __NR_accept4)
+	if (cat == NATIVE_CAT_SOCK) {
+		if (req->nr == NATIVE_NR(accept) || req->nr == NATIVE_NR(accept4))
 			return req->type == UKN_HOST_RESULT;
-		if (dec.nr == __NR_sendmsg || dec.nr == __NR_recvmsg ||
-		    dec.nr == __NR_sendmmsg || dec.nr == __NR_recvmmsg)
+		if (req->nr == NATIVE_NR(sendmsg) || req->nr == NATIVE_NR(recvmsg) ||
+		    req->nr == NATIVE_NR(sendmmsg) || req->nr == NATIVE_NR(recvmmsg))
 			return req->type == UKN_SYSCALL || req->type == UKN_HOST_RESULT;
 		if (req->type == UKN_SYSCALL)
-			return req->prepared || dec.nr == __NR_connect;
+			return req->prepared || req->nr == NATIVE_NR(connect);
 		return req->type == UKN_COPIED;
 	}
 	if (req->type == UKN_SYSCALL) {
 		if (req->prepared)
 			return true;
-		if (dec.cat == NATIVE_CAT_PATH)
-			return dec.nr == __NR_getcwd;
-		if (dec.cat == NATIVE_CAT_CORE)
-			return dec.nr == __NR_sendfile || dec.nr == __NR_splice;
-		if (dec.cat == NATIVE_CAT_WAIT)
-			return dec.nr == __NR_ppoll || dec.nr == __NR_pselect6 ||
-			       dec.nr == __NR_epoll_pwait2;
+		if (cat == NATIVE_CAT_PATH)
+			return req->nr == NATIVE_NR(getcwd);
+		if (cat == NATIVE_CAT_CORE)
+			return req->nr == NATIVE_NR(sendfile) || req->nr == NATIVE_NR(splice);
+		if (cat == NATIVE_CAT_WAIT)
+			return req->nr == NATIVE_NR(ppoll) || req->nr == NATIVE_NR(pselect6) ||
+			       req->nr == NATIVE_NR(epoll_pwait2) || req->nr == NATIVE_NR(epoll_pwait) ||
+			       x86_call(req->nr, poll) || x86_call(req->nr, select) ||
+			       x86_call(req->nr, epoll_wait);
 		return false;
 	}
 	return req->type == UKN_COPIED;
@@ -1107,15 +1008,15 @@ static bool native_cancellable(const struct ukn_request *req)
 
 static bool native_prepared_valid(const struct ukn_request *req)
 {
-	struct native_decoded dec = native_decode(req->nr);
+	enum native_cat cat = native_category(req->nr);
 
 	if (req->type != UKN_SYSCALL || req->result || req->prepared > UKN_DATA_SIZE)
 		return false;
-	return (dec.cat == NATIVE_CAT_CORE &&
-		(dec.nr == __NR_read || dec.nr == __NR_write ||
-		 dec.nr == __NR_pread64 || dec.nr == __NR_pwrite64)) ||
-	       (dec.cat == NATIVE_CAT_SOCK &&
-		(dec.nr == __NR_sendto || dec.nr == __NR_recvfrom));
+	return (cat == NATIVE_CAT_CORE &&
+		(req->nr == NATIVE_NR(read) || req->nr == NATIVE_NR(write) ||
+		 req->nr == NATIVE_NR(pread64) || req->nr == NATIVE_NR(pwrite64))) ||
+	       (cat == NATIVE_CAT_SOCK &&
+		(req->nr == NATIVE_NR(sendto) || req->nr == NATIVE_NR(recvfrom)));
 }
 
 static int native_deliver_inner(const struct ukn_request *req, u8 ring_id, bool *delivered)
@@ -2332,12 +2233,12 @@ release:
 
 static bool native_read_vector(int nr)
 {
-	return nr == __NR_readv || nr == __NR_preadv || nr == __NR_preadv2;
+	return nr == NATIVE_NR(readv) || nr == NATIVE_NR(preadv) || nr == NATIVE_NR(preadv2);
 }
 
 static bool native_write_vector(int nr)
 {
-	return nr == __NR_writev || nr == __NR_pwritev || nr == __NR_pwritev2;
+	return nr == NATIVE_NR(writev) || nr == NATIVE_NR(pwritev) || nr == NATIVE_NR(pwritev2);
 }
 
 static bool native_fd_valid(unsigned int fd, int nr)
@@ -2350,19 +2251,32 @@ static bool native_fd_valid(unsigned int fd, int nr)
 	file = files_lookup_fd_raw(files, fd);
 	if (!file)
 		return false;
-	if (nr == __NR_close)
+	if (nr == NATIVE_NR(close))
 		return true;
 	if (is_native_runtime_file(file))
 		return false;
 	if (file->f_mode & FMODE_PATH)
-		return nr == __NR_fcntl || nr == __NR_fstat;
-	if (((nr == __NR_read || native_read_vector(nr) || nr == __NR_pread64) &&
+		return nr == NATIVE_NR(fcntl) || nr == NATIVE_NR(fstat);
+	if (((nr == NATIVE_NR(read) || native_read_vector(nr) || nr == NATIVE_NR(pread64)) &&
 	     !(file->f_mode & FMODE_READ)) ||
-	    ((nr == __NR_write || native_write_vector(nr) || nr == __NR_pwrite64) &&
+	    ((nr == NATIVE_NR(write) || native_write_vector(nr) || nr == NATIVE_NR(pwrite64)) &&
 	     !(file->f_mode & FMODE_WRITE)))
 		return false;
 	return true;
 }
+
+#if defined(__x86_64__) && !defined(CONFIG_KW_X64_ABI)
+#include "native_scalars.h"
+
+/* Hybrid guests enter the same arm64 syscall table as kwemu. Only the
+ * validated scalar subset reaches this point from an x86-64 task.
+ */
+#define SCALAR_NR(name) [NATIVE_NR(name)] = __NR_##name,
+static const u16 native_to_arm64[NATIVE_NR(syscalls)] = {
+	NATIVE_SCALARS(SCALAR_NR)
+};
+#undef SCALAR_NR
+#endif
 
 static long native_syscall6(struct native_task *n, int nr, unsigned long a0,
 			    unsigned long a1, unsigned long a2, unsigned long a3,
@@ -2372,6 +2286,11 @@ static long native_syscall6(struct native_task *n, int nr, unsigned long a0,
 	unsigned long pc = regs->user.pc;
 	long ret;
 
+#if defined(__x86_64__) && !defined(CONFIG_KW_X64_ABI)
+	if ((unsigned int)nr >= ARRAY_SIZE(native_to_arm64) || !native_to_arm64[nr])
+		return -ENOSYS;
+	nr = native_to_arm64[nr];
+#endif
 	/* Enter as for SVC, with interrupts disabled and real guest pointers. */
 	local_irq_disable();
 	irqentry_exit_to_user_mode(regs);
@@ -2389,7 +2308,7 @@ static long native_syscall6(struct native_task *n, int nr, unsigned long a0,
 	regs->user.x[3] = a3;
 	regs->user.x[4] = a4;
 	regs->user.x[5] = a5;
-	do_syscall(regs);
+	do_syscall(regs, sys_call_table, NR_syscalls);
 	ret = regs->user.x[0];
 	regs->cause = PT_CAUSE_NONE;
 	irqentry_enter_from_user_mode(regs);
@@ -2438,10 +2357,10 @@ static long native_io_call(struct native_task *n, struct ukn_request *req,
 		      struct ukn_response *resp, struct ukn_slot *slot, int nr, unsigned int fd)
 {
 	bool vector = native_read_vector(nr) || native_write_vector(nr);
-	bool write = nr == __NR_write || native_write_vector(nr) || nr == __NR_pwrite64;
-	bool positioned = nr == __NR_pread64 || nr == __NR_pwrite64;
-	bool vpos = vector && nr != __NR_readv && nr != __NR_writev;
-	bool v2 = nr == __NR_preadv2 || nr == __NR_pwritev2;
+	bool write = nr == NATIVE_NR(write) || native_write_vector(nr) || nr == NATIVE_NR(pwrite64);
+	bool positioned = nr == NATIVE_NR(pread64) || nr == NATIVE_NR(pwrite64);
+	bool vpos = vector && nr != NATIVE_NR(readv) && nr != NATIVE_NR(writev);
+	bool v2 = nr == NATIVE_NR(preadv2) || nr == NATIVE_NR(pwritev2);
 	u64 count = vector ? req->result : READ_ONCE(slot->args[2]);
 	s64 pos = (positioned || vpos) ? READ_ONCE(slot->args[3]) : 0;
 	rwf_t rwf = v2 ? (__force rwf_t)READ_ONCE(slot->args[5]) : 0;
@@ -2491,7 +2410,7 @@ static long native_io_call(struct native_task *n, struct ukn_request *req,
 	/* A bounded, coalesced prefix cannot preserve atomic write units. */
 	if (count && (rwf & RWF_ATOMIC))
 		return -EOPNOTSUPP;
-	if (nr == __NR_getdents64)
+	if (nr == NATIVE_NR(getdents64))
 		count = (u32)count;
 	if (write && count > UKN_DATA_SIZE && native_datagram(fd))
 		return -EMSGSIZE;
@@ -2510,7 +2429,7 @@ static long native_io_call(struct native_task *n, struct ukn_request *req,
 		native_recv(n, req);
 		slot = n->frame;
 		buf = slot->data;
-		if (req->type != UKN_COPIED || native_decode(req->nr).nr != nr ||
+		if (req->type != UKN_COPIED || req->nr != nr ||
 		    req->result > len || req->result < -MAX_ERRNO)
 			do_exit(125 << 8);
 		/*
@@ -2526,7 +2445,7 @@ static long native_io_call(struct native_task *n, struct ukn_request *req,
 		}
 	}
 
-	if (nr == __NR_getdents64) {
+	if (nr == NATIVE_NR(getdents64)) {
 		if (available < min_t(u64, count, UKN_DATA_SIZE)) {
 			len = min_t(u64, count, UKN_DATA_SIZE);
 			result = uk_native_fault_getdents64(fd, buf, len, available,
@@ -2612,14 +2531,14 @@ io_done:
 			}
 		}
 	}
-	if (!write && nr != __NR_getdents64 && fault && result > 0)
+	if (!write && nr != NATIVE_NR(getdents64) && fault && result > 0)
 		return -EFAULT;
 	if (!write && result > 0) {
-		size_t copied = nr == __NR_getdents64 && getdents_copied ?
+		size_t copied = nr == NATIVE_NR(getdents64) && getdents_copied ?
 				getdents_copied : result;
 
 		/* Short reads and interrupted reads write back only completed bytes. */
-		if ((nr != __NR_getdents64 && result > available) || copied > available)
+		if ((nr != NATIVE_NR(getdents64) && result > available) || copied > available)
 			return -EFAULT;
 		resp->arg = 1;
 		resp->len = copied;
@@ -2630,10 +2549,10 @@ io_done:
 static long native_io(struct native_task *n, struct ukn_request *req,
 		      struct ukn_response *resp, struct ukn_slot *slot, int nr, unsigned int fd)
 {
-	bool write = nr == __NR_write || native_write_vector(nr) || nr == __NR_pwrite64;
+	bool write = nr == NATIVE_NR(write) || native_write_vector(nr) || nr == NATIVE_NR(pwrite64);
 	long result = native_io_call(n, req, resp, slot, nr, fd);
 
-	if (nr == __NR_getdents64)
+	if (nr == NATIVE_NR(getdents64))
 		return result;
 	if (result > 0) {
 		if (write)
@@ -2648,6 +2567,7 @@ static long native_io(struct native_task *n, struct ukn_request *req,
 	return result;
 }
 
+#if defined(__x86_64__) && !defined(CONFIG_KW_X64_ABI)
 /* arch/x86/include/uapi/asm/stat.h, 64-bit layout. In particular nlink
  * precedes mode, blksize is 64-bit and padding must not expose stale bytes.
  */
@@ -2659,37 +2579,36 @@ struct native_x86_stat {
 	u64 atime, atime_nsec, mtime, mtime_nsec, ctime, ctime_nsec;
 	s64 unused[3];
 };
+#endif
 
 static long native_stat_output(struct ukn_response *resp, struct ukn_slot *slot,
 			       const struct kstat *st, unsigned int arg)
 {
-	struct stat stat;
-	int error = cp_new_stat_kernel(st, &stat);
+#if defined(__x86_64__) && !defined(CONFIG_KW_X64_ABI)
+	struct native_x86_stat *out = (void *)slot->data;
+
+	BUILD_BUG_ON(sizeof(*out) != 144);
+	*out = (struct native_x86_stat){
+		.dev = new_encode_dev(st->dev), .ino = st->ino, .nlink = st->nlink,
+		.mode = st->mode,
+		.uid = from_kuid_munged(current_user_ns(), st->uid),
+		.gid = from_kgid_munged(current_user_ns(), st->gid),
+		.rdev = new_encode_dev(st->rdev), .size = st->size, .blksize = st->blksize,
+		.blocks = st->blocks,
+		.atime = st->atime.tv_sec, .atime_nsec = st->atime.tv_nsec,
+		.mtime = st->mtime.tv_sec, .mtime_nsec = st->mtime.tv_nsec,
+		.ctime = st->ctime.tv_sec, .ctime_nsec = st->ctime.tv_nsec,
+	};
+	resp->len = sizeof(*out);
+#else
+	struct stat *out = (void *)slot->data;
+	int error = cp_new_stat_kernel(st, out);
 
 	if (error)
 		return error;
-
-	BUILD_BUG_ON(sizeof(stat) != 128);
-	BUILD_BUG_ON(sizeof(struct native_x86_stat) != 144);
-	if (NATIVE_APP_ARCH == UKN_X86_64) {
-		struct native_x86_stat out = {
-			.dev = new_encode_dev(st->dev), .ino = st->ino, .nlink = st->nlink,
-			.mode = st->mode,
-			.uid = from_kuid_munged(current_user_ns(), st->uid),
-			.gid = from_kgid_munged(current_user_ns(), st->gid),
-			.rdev = new_encode_dev(st->rdev), .size = st->size, .blksize = st->blksize,
-			.blocks = st->blocks,
-			.atime = st->atime.tv_sec, .atime_nsec = st->atime.tv_nsec,
-			.mtime = st->mtime.tv_sec, .mtime_nsec = st->mtime.tv_nsec,
-			.ctime = st->ctime.tv_sec, .ctime_nsec = st->ctime.tv_nsec,
-		};
-
-		memcpy(slot->data, &out, sizeof(out));
-		resp->len = sizeof(out);
-	} else {
-		memcpy(slot->data, &stat, sizeof(stat));
-		resp->len = sizeof(stat);
-	}
+	BUILD_BUG_ON(sizeof(*out) != (IS_ENABLED(CONFIG_KW_X64_ABI) ? 144 : 128));
+	resp->len = sizeof(*out);
+#endif
 	resp->arg = arg;
 	return 0;
 }
@@ -2927,15 +2846,16 @@ static long native_ioctl(struct native_task *n, struct ukn_request *req,
 	return 0;
 }
 
-/* x86-64 interchanges the two pairs of bits at 14..17. The same swap
- * converts F_GETFL in one direction and F_SETFL in the other.
+/* Native and emulated tasks can share open files in the unified kernel.
+ * Only at the VFS boundary translate the four divergent O_* bits. The
+ * same swap converts F_GETFL in one direction and F_SETFL in the other.
  */
 static unsigned int native_file_flags(unsigned int flags)
 {
 	unsigned int low = O_DIRECTORY | O_NOFOLLOW;
 	unsigned int high = O_DIRECT | O_LARGEFILE;
 
-	if (NATIVE_APP_ARCH != UKN_X86_64)
+	if (NATIVE_APP_ARCH != UKN_X86_64 || IS_ENABLED(CONFIG_KW_X64_ABI))
 		return flags;
 	return (flags & ~(low | high)) | ((flags & low) << 2) | ((flags & high) >> 2);
 }
@@ -2962,7 +2882,7 @@ static long native_fcntl(struct native_task *n, struct ukn_slot *slot, unsigned 
 	default:
 		return -EOPNOTSUPP;
 	}
-	ret = native_syscall(n, __NR_fcntl, fd, cmd, arg, 0);
+	ret = native_syscall(n, NATIVE_NR(fcntl), fd, cmd, arg, 0);
 	if (ret >= 0 && cmd == F_GETFL)
 		return native_file_flags(ret);
 	return ret;
@@ -3004,10 +2924,10 @@ static long native_open(struct native_task *n, struct ukn_request *req, struct u
 {
 	struct native_runtime *rt = n->runtime;
 	const char *path = (const char *)slot->data;
-	bool create = NATIVE_APP_ARCH == UKN_X86_64 && req->nr == 85;
-	bool at = !create && !(NATIVE_APP_ARCH == UKN_X86_64 && req->nr == 2);
+	bool create = x86_call(req->nr, creat);
+	bool at = !create && !x86_call(req->nr, open);
 	int dfd = at ? (int)READ_ONCE(slot->args[0]) : AT_FDCWD;
-	bool strict = req->nr == __NR_openat2;
+	bool strict = req->nr == NATIVE_NR(openat2);
 	struct open_how how = {};
 	size_t prefix = strict ? sizeof(how) : 0;
 	u32 path_len;
@@ -3078,8 +2998,8 @@ static long native_dup(struct native_task *n, struct ukn_request *req,
 		       struct ukn_slot *slot, int nr, unsigned int oldfd)
 {
 	struct native_runtime *rt = n->runtime;
-	bool dup2 = NATIVE_APP_ARCH == UKN_X86_64 && req->nr == 33;
-	bool exact = nr == __NR_dup3;
+	bool dup2 = x86_call(req->nr, dup2);
+	bool exact = dup2 || nr == NATIVE_NR(dup3);
 	bool runtime = req->result == 1;
 	unsigned int arg = READ_ONCE(slot->args[1]);
 	unsigned int flags = 0, first = 0;
@@ -3108,7 +3028,7 @@ static long native_dup(struct native_task *n, struct ukn_request *req,
 		fput(file);
 		return -EBADF;
 	}
-	if (nr == __NR_fcntl) {
+	if (nr == NATIVE_NR(fcntl)) {
 		first = READ_ONCE(slot->args[2]);
 		if (first >= rlimit(RLIMIT_NOFILE)) {
 			fput(file);
@@ -3136,7 +3056,7 @@ static long native_dup(struct native_task *n, struct ukn_request *req,
 		fput(file);
 		return exact ? -EBADF : -EMFILE;
 	}
-	if (!exact && native_fd_valid(fd, __NR_close)) {
+	if (!exact && native_fd_valid(fd, NATIVE_NR(close))) {
 		fput(file);
 		return -EBUSY;
 	}
@@ -3170,7 +3090,7 @@ static long native_update_fd(struct native_task *n, struct ukn_request *req,
 	 * A stale close/F_SETFD must not touch a newly installed descriptor.
 	 */
 	ret = native_fd_report(n, req, UKN_CONTINUE_REPORT);
-	if (nr == __NR_close) {
+	if (nr == NATIVE_NR(close)) {
 		if (!ret)
 			ret = close_fd(fd);
 		else if (runtime && ret != -EBADF)
@@ -3261,9 +3181,9 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 	size_t count = READ_ONCE(slot->args[4]);
 	long ret;
 
-	if (nr == __NR_splice && !count)
+	if (nr == NATIVE_NR(splice) && !count)
 		return 0;
-	if (nr == __NR_copy_file_range && READ_ONCE(slot->args[5]))
+	if (nr == NATIVE_NR(copy_file_range) && READ_ONCE(slot->args[5]))
 		return -EINVAL;
 	if (src || dst) {
 		if (req->input_len != bytes)
@@ -3276,14 +3196,14 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 
 		if (fd_empty(f_in) || fd_empty(f_out))
 			return -EBADF;
-		if (nr == __NR_splice) {
+		if (nr == NATIVE_NR(splice)) {
 			ret = uk_native_splice_prepare(fd_file(f_in), fd_file(f_out), src, dst);
 			if (ret)
 				return ret;
 		}
 		if (req->result) {
 			ret = -EFAULT;
-		} else if (nr == __NR_splice) {
+		} else if (nr == NATIVE_NR(splice)) {
 			ret = do_splice(fd_file(f_in), src ? &offsets[0] : NULL,
 					fd_file(f_out), dst ? &offsets[1] : NULL, count,
 					(u32)READ_ONCE(slot->args[5]));
@@ -3307,7 +3227,7 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 			}
 		}
 	}
-	if ((ret > 0 || (!ret && nr == __NR_splice)) && (src || dst)) {
+	if ((ret > 0 || (!ret && nr == NATIVE_NR(splice))) && (src || dst)) {
 		memcpy(slot->data, offsets, bytes);
 		resp->arg = 1;
 		resp->len = bytes;
@@ -3327,14 +3247,14 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 static long native_call(struct native_task *n, struct ukn_request *req,
 			struct ukn_response *resp, bool *push_meta)
 {
-	struct native_decoded dec = native_decode(req->nr);
+	enum native_cat cat = native_category(req->nr);
 	struct ukn_slot *slot = n->frame;
 	unsigned int fd;
-	int nr = dec.nr;
+	int nr = req->nr;
 
 	if (!slot)
 		return -ENOMEM;
-	switch (dec.cat) {
+	switch (cat) {
 #ifdef CONFIG_NET
 	case NATIVE_CAT_SOCK:
 		return native_socket_call(n, req, slot, resp, nr, push_meta);
@@ -3351,39 +3271,41 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		return -ENOSYS;
 	}
 
-	if (nr == __NR_kill) {
+	if (nr == NATIVE_NR(kill)) {
 		if (req->result > 0)
 			return native_waiter_kill(n, req, slot);
-		return native_syscall6(n, __NR_kill,
+		return native_syscall6(n, NATIVE_NR(kill),
 				       (pid_t)READ_ONCE(slot->args[0]),
 				       (int)READ_ONCE(slot->args[1]), 0, 0, 0, 0);
 	}
-	if (nr == __NR_getppid)
-		return native_syscall6(n, __NR_getppid, 0, 0, 0, 0, 0, 0);
-	if (nr == __NR_getpgid || nr == __NR_getsid)
+	if (nr == NATIVE_NR(getppid))
+		return native_syscall6(n, NATIVE_NR(getppid), 0, 0, 0, 0, 0, 0);
+	if (nr == NATIVE_NR(getpgid) || nr == NATIVE_NR(getsid))
 		return native_syscall6(n, nr, (pid_t)READ_ONCE(slot->args[0]),
 				       0, 0, 0, 0, 0);
-	if (nr == __NR_clone || nr == __NR_clone3)
+	if (nr == NATIVE_NR(clone) || nr == NATIVE_NR(clone3) ||
+	    x86_call(nr, fork) || x86_call(nr, vfork))
 		return native_clone(n, req);
-	if (nr == __NR_execve || nr == __NR_execveat)
+	if (nr == NATIVE_NR(execve) || nr == NATIVE_NR(execveat))
 		return native_reexec_call(n, req, slot, nr);
-	if (nr == __NR_openat || nr == __NR_openat2)
+	if (nr == NATIVE_NR(openat) || nr == NATIVE_NR(openat2) ||
+	    x86_call(nr, open) || x86_call(nr, creat))
 		return native_open(n, req, slot);
-	if (nr == __NR_close_range)
+	if (nr == NATIVE_NR(close_range))
 		return native_close_range(n, req, slot);
-	if (nr == __NR_prctl) {
+	if (nr == NATIVE_NR(prctl)) {
 		int opt = (int)READ_ONCE(slot->args[0]);
 
 		if (opt != PR_SET_NO_NEW_PRIVS && opt != PR_GET_NO_NEW_PRIVS)
 			return -EINVAL;
-		return native_syscall6(n, __NR_prctl, opt, READ_ONCE(slot->args[1]),
+		return native_syscall6(n, NATIVE_NR(prctl), opt, READ_ONCE(slot->args[1]),
 				       READ_ONCE(slot->args[2]), READ_ONCE(slot->args[3]),
 				       READ_ONCE(slot->args[4]), 0);
 	}
-	if (nr == __NR_getuid || nr == __NR_geteuid ||
-	    nr == __NR_getgid || nr == __NR_getegid)
+	if (nr == NATIVE_NR(getuid) || nr == NATIVE_NR(geteuid) ||
+	    nr == NATIVE_NR(getgid) || nr == NATIVE_NR(getegid))
 		return native_syscall6(n, nr, 0, 0, 0, 0, 0, 0);
-	if (nr == __NR_setgroups) {
+	if (nr == NATIVE_NR(setgroups)) {
 		int size = (int)READ_ONCE(slot->args[0]);
 
 		if (size < 0 || (u32)size > UKN_DATA_SIZE / sizeof(gid_t))
@@ -3392,7 +3314,7 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 			return -EPROTO;
 		return uk_native_setgroups(size, (const gid_t *)slot->data);
 	}
-	if (nr == __NR_getgroups) {
+	if (nr == NATIVE_NR(getgroups)) {
 		int size = (int)READ_ONCE(slot->args[0]);
 		int count;
 
@@ -3405,19 +3327,19 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		}
 		return count;
 	}
-	if (nr == __NR_setuid || nr == __NR_setgid)
+	if (nr == NATIVE_NR(setuid) || nr == NATIVE_NR(setgid))
 		return native_syscall6(n, nr, (u32)READ_ONCE(slot->args[0]),
 				       0, 0, 0, 0, 0);
-	if (nr == __NR_setreuid || nr == __NR_setregid)
+	if (nr == NATIVE_NR(setreuid) || nr == NATIVE_NR(setregid))
 		return native_syscall6(n, nr, (u32)READ_ONCE(slot->args[0]),
 				       (u32)READ_ONCE(slot->args[1]), 0, 0, 0, 0);
-	if (nr == __NR_setresuid || nr == __NR_setresgid)
+	if (nr == NATIVE_NR(setresuid) || nr == NATIVE_NR(setresgid))
 		return native_syscall6(n, nr, (u32)READ_ONCE(slot->args[0]),
 				       (u32)READ_ONCE(slot->args[1]),
 				       (u32)READ_ONCE(slot->args[2]), 0, 0, 0);
-	if (nr == __NR_setsid)
-		return native_syscall6(n, __NR_setsid, 0, 0, 0, 0, 0, 0);
-	if (nr == __NR_pidfd_open) {
+	if (nr == NATIVE_NR(setsid))
+		return native_syscall6(n, NATIVE_NR(setsid), 0, 0, 0, 0, 0, 0);
+	if (nr == NATIVE_NR(pidfd_open)) {
 		pid_t pid = (pid_t)READ_ONCE(slot->args[0]);
 		unsigned int flags = (unsigned int)READ_ONCE(slot->args[1]);
 		struct file *file;
@@ -3435,7 +3357,7 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		fd_install(pfd, file);
 		return pfd;
 	}
-	if (nr == __NR_memfd_create) {
+	if (nr == NATIVE_NR(memfd_create)) {
 		unsigned int flags = (unsigned int)READ_ONCE(slot->args[1]);
 		struct file *file;
 		long mfd;
@@ -3456,22 +3378,22 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		fd_install(mfd, file);
 		return mfd;
 	}
-	if (nr == __NR_sync) {
+	if (nr == NATIVE_NR(sync)) {
 		ksys_sync();
 		return 0;
 	}
-	if (nr == __NR_sethostname) {
+	if (nr == NATIVE_NR(sethostname)) {
 		long len = (long)READ_ONCE(slot->args[1]);
 
 		if (len < 0 || len > __NEW_UTS_LEN || req->input_len != (u32)len)
 			return -EINVAL;
 		return uk_native_sethostname((const char *)slot->data, (int)len);
 	}
-	if (nr == __NR_reboot)
-		return native_syscall6(n, __NR_reboot, (u32)READ_ONCE(slot->args[0]),
+	if (nr == NATIVE_NR(reboot))
+		return native_syscall6(n, NATIVE_NR(reboot), (u32)READ_ONCE(slot->args[0]),
 				       (u32)READ_ONCE(slot->args[1]),
 				       (u32)READ_ONCE(slot->args[2]), 0, 0, 0);
-	if (nr == __NR_unshare) {
+	if (nr == NATIVE_NR(unshare)) {
 		unsigned long fl = READ_ONCE(slot->args[0]);
 
 		if (fl & ~(CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWIPC |
@@ -3479,7 +3401,7 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 			return -EOPNOTSUPP;
 		return ksys_unshare(fl);
 	}
-	if (nr == __NR_mount) {
+	if (nr == NATIVE_NR(mount)) {
 		struct ukn_mount_hdr hdr;
 		const char *src = NULL, *tgt = NULL, *fstype = NULL, *data = NULL;
 		u32 off = sizeof(hdr);
@@ -3518,16 +3440,16 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		return uk_native_mount(src, tgt, fstype, (unsigned long)hdr.flags, data);
 	}
 
-	if (nr == __NR_getrlimit || nr == __NR_setrlimit || nr == __NR_prlimit64) {
-		bool input = nr == __NR_setrlimit ||
-			     (nr == __NR_prlimit64 && READ_ONCE(slot->args[2]));
-		bool output = nr == __NR_getrlimit ||
-			      (nr == __NR_prlimit64 && READ_ONCE(slot->args[3]));
-		unsigned long resource = READ_ONCE(slot->args[nr == __NR_prlimit64]);
+	if (nr == NATIVE_NR(getrlimit) || nr == NATIVE_NR(setrlimit) || nr == NATIVE_NR(prlimit64)) {
+		bool input = nr == NATIVE_NR(setrlimit) ||
+			     (nr == NATIVE_NR(prlimit64) && READ_ONCE(slot->args[2]));
+		bool output = nr == NATIVE_NR(getrlimit) ||
+			      (nr == NATIVE_NR(prlimit64) && READ_ONCE(slot->args[3]));
+		unsigned long resource = READ_ONCE(slot->args[nr == NATIVE_NR(prlimit64)]);
 		struct rlimit new_rlim, old_rlim;
 		int ret;
 
-		if (nr == __NR_prlimit64 && READ_ONCE(slot->args[0]))
+		if (nr == NATIVE_NR(prlimit64) && READ_ONCE(slot->args[0]))
 			return -EOPNOTSUPP;
 		if (req->input_len != (input ? sizeof(struct rlimit) : 0))
 			return -EPROTO;
@@ -3542,7 +3464,7 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		}
 		return ret;
 	}
-	if (nr == __NR_uname) {
+	if (nr == NATIVE_NR(uname)) {
 		BUILD_BUG_ON(sizeof(struct new_utsname) != 390);
 		uk_native_uname((struct new_utsname *)slot->data);
 		resp->arg = 0;
@@ -3551,50 +3473,50 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 	}
 
 	fd = READ_ONCE(slot->args[0]);
-	if (nr == __NR_close)
+	if (nr == NATIVE_NR(close))
 		return native_update_fd(n, req, nr, fd, false);
-	if (nr == __NR_fcntl && (u32)READ_ONCE(slot->args[1]) == F_SETFD)
+	if (nr == NATIVE_NR(fcntl) && (u32)READ_ONCE(slot->args[1]) == F_SETFD)
 		return native_update_fd(n, req, nr, fd, READ_ONCE(slot->args[2]) & FD_CLOEXEC);
-	if (nr == __NR_dup || nr == __NR_dup3 ||
-	    (nr == __NR_fcntl && ((u32)READ_ONCE(slot->args[1]) == F_DUPFD ||
+	if (nr == NATIVE_NR(dup) || nr == NATIVE_NR(dup3) || x86_call(nr, dup2) ||
+	    (nr == NATIVE_NR(fcntl) && ((u32)READ_ONCE(slot->args[1]) == F_DUPFD ||
 				  (u32)READ_ONCE(slot->args[1]) == F_DUPFD_CLOEXEC)))
 		return native_dup(n, req, slot, nr, fd);
 	if (req->result < 0)
 		return req->result;
-	if (nr == __NR_sendfile)
+	if (nr == NATIVE_NR(sendfile))
 		return native_sendfile(n, req, slot, resp, fd);
-	if (nr == __NR_splice)
+	if (nr == NATIVE_NR(splice))
 		return native_file_io(n, req, slot, resp, fd, nr);
 	if (!native_fd_valid(fd, nr))
 		return -EBADF;
 	switch (nr) {
-	case __NR_copy_file_range:
+	case NATIVE_NR(copy_file_range):
 		return native_file_io(n, req, slot, resp, fd, nr);
-	case __NR_lseek:
+	case NATIVE_NR(lseek):
 		return native_syscall(n, nr, fd, READ_ONCE(slot->args[1]),
 				      (u32)READ_ONCE(slot->args[2]), 0);
-	case __NR_fsync:
-	case __NR_fdatasync:
+	case NATIVE_NR(fsync):
+	case NATIVE_NR(fdatasync):
 		return native_syscall(n, nr, fd, 0, 0, 0);
-	case __NR_ftruncate:
+	case NATIVE_NR(ftruncate):
 		return native_syscall(n, nr, fd, READ_ONCE(slot->args[1]), 0, 0);
-	case __NR_preadv:
-	case __NR_pwritev:
-	case __NR_preadv2:
-	case __NR_pwritev2:
-	case __NR_pread64:
-	case __NR_pwrite64:
-	case __NR_getdents64:
-	case __NR_read:
-	case __NR_write:
-	case __NR_readv:
-	case __NR_writev:
+	case NATIVE_NR(preadv):
+	case NATIVE_NR(pwritev):
+	case NATIVE_NR(preadv2):
+	case NATIVE_NR(pwritev2):
+	case NATIVE_NR(pread64):
+	case NATIVE_NR(pwrite64):
+	case NATIVE_NR(getdents64):
+	case NATIVE_NR(read):
+	case NATIVE_NR(write):
+	case NATIVE_NR(readv):
+	case NATIVE_NR(writev):
 		return native_io(n, req, resp, slot, nr, fd);
-	case __NR_fstat:
+	case NATIVE_NR(fstat):
 		return native_fstat(n, resp, slot, fd);
-	case __NR_ioctl:
+	case NATIVE_NR(ioctl):
 		return native_ioctl(n, req, resp, slot, fd);
-	case __NR_fcntl:
+	case NATIVE_NR(fcntl):
 		return native_fcntl(n, slot, fd);
 	default:
 		return -EOPNOTSUPP;

@@ -8,6 +8,22 @@ obj-y += native.o native_user.o native_devices.o $(if $(filter aarch64,$(KW_NATI
 CFLAGS_native.o += -I$(KW_INCLUDE)
 CFLAGS_native_user.o += -I$(KW_INCLUDE)
 CFLAGS_native_devices.o += -I$(KW_INCLUDE)
+
+# Native requests carry the host's Linux numbers. Keep the generated
+# namespace separate from the arm64 numbers used by emulated tasks.
+ifeq ($(KW_NATIVE),x86_64)
+ifndef CONFIG_KW_X64_ABI
+targets += native_unistd.h
+CFLAGS_native_user.o += -I$(obj)
+quiet_cmd_native_nr = SYSHDR  $@
+      cmd_native_nr = $(CONFIG_SHELL) $(srctree)/scripts/syscallhdr.sh \
+	--abis common,64 --emit-nr --prefix native_ $< $@
+$(obj)/native_unistd.h: $(srctree)/arch/x86/entry/syscalls/syscall_64.tbl \
+		       $(srctree)/scripts/syscallhdr.sh FORCE
+	$(call if_changed,native_nr)
+$(obj)/native_user.o: $(obj)/native_unistd.h
+endif
+endif
 else
 obj-y += entry.o
 obj-y += head.o
@@ -39,4 +55,5 @@ endif
 # user code.
 ifeq ($(KWEMU),)
 obj-y += kwemu_stub.o
+CFLAGS_native.o += -DKW_NO_EMU
 endif

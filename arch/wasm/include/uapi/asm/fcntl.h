@@ -17,6 +17,7 @@
 #ifndef __ASM_FCNTL_H
 #define __ASM_FCNTL_H
 
+#ifndef CONFIG_KW_X64_ABI
 /*
  * Using our own definitions for AArch32 (compat) support.
  */
@@ -24,6 +25,7 @@
 #define O_NOFOLLOW	(1 << 15)	/* don't follow links */
 #define O_DIRECT	(1 << 16)	/* direct disk access hint - currently ignored */
 #define O_LARGEFILE	(1 << 17)
+#endif
 
 #include <asm-generic/fcntl.h>
 

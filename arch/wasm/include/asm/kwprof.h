@@ -13,6 +13,11 @@
 #include <linux/compiler.h>
 #include <linux/types.h>
 
+struct kw_cpu;
+
+/* kwemu, not part of its ABI: how the last interrupt or budget stop was seen. */
+u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block);
+
 /* The layout below; the host refuses another. */
 #define KW_PROF_VERSION		2
 /* Samples per CPU ring (a power of two). */

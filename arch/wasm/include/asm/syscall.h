@@ -82,7 +82,7 @@ static inline void syscall_set_arguments(struct task_struct *task,
 
 static inline int syscall_get_arch(struct task_struct *task)
 {
-	return AUDIT_ARCH_AARCH64;
+	return IS_ENABLED(CONFIG_KW_X64_ABI) ? AUDIT_ARCH_X86_64 : AUDIT_ARCH_AARCH64;
 }
 
 static inline bool arch_syscall_is_vdso_sigreturn(struct pt_regs *regs)

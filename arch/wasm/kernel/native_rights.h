@@ -34,7 +34,7 @@ static int native_unix_pair(struct file **files, int type, int protocol)
 static long native_pair(struct native_task *n, struct ukn_request *req,
 			struct ukn_slot *slot, int nr)
 {
-	bool sockets = nr == __NR_socketpair;
+	bool sockets = nr == NATIVE_NR(socketpair);
 	int type = READ_ONCE(slot->args[1]);
 	int protocol = READ_ONCE(slot->args[2]);
 	struct file *files[2];
@@ -53,7 +53,7 @@ static long native_pair(struct native_task *n, struct ukn_request *req,
 		if (flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK))
 			return -EINVAL;
 	} else {
-		bool legacy = NATIVE_APP_ARCH == UKN_X86_64 && req->nr == 22;
+		bool legacy = x86_call(req->nr, pipe);
 
 		flags = legacy ? 0 : native_file_flags(type);
 		if (flags & ~(O_CLOEXEC | O_NONBLOCK | O_DIRECT))

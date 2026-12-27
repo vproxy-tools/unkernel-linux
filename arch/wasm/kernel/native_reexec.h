@@ -145,7 +145,7 @@ static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *
 		return -EINVAL;
 	if (input->flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))
 		return -EINVAL;
-	if (nr == __NR_execve && (input->dirfd != AT_FDCWD || input->flags))
+	if (nr == NATIVE_NR(execve) && (input->dirfd != AT_FDCWD || input->flags))
 		return -EINVAL;
 
 	strings = input->argc + input->envc;

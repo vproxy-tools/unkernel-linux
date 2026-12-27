@@ -4,7 +4,7 @@
 #define _WASM_KERNEL_NATIVE_USER_H
 
 struct pt_regs;
-void do_syscall(struct pt_regs *regs);
+void do_syscall(struct pt_regs *regs, void *const *table, unsigned int count);
 
 #ifdef CONFIG_KW_NATIVE
 /* Private arch flag following TIF_SINGLESTEP. Inherited by native threads. */

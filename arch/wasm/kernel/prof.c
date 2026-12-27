@@ -54,9 +54,6 @@
 #include <asm/ptrace.h>
 #include <asm/wasm.h>
 
-/* kwemu, not part of its ABI: how the last interrupt or budget stop was seen. */
-u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block);
-
 struct kw_prof kw_prof = {
 	.version	= KW_PROF_VERSION,
 	.nr_rings	= NR_CPUS,

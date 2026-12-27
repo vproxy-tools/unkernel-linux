@@ -57,7 +57,7 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
 	return sys_ni_syscall();
 }
 
-void do_syscall(struct pt_regs *regs)
+void do_syscall(struct pt_regs *regs, void *const *table, unsigned int count)
 {
 	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
 	long nr = (int)regs->user.x[8];
@@ -78,9 +78,9 @@ void do_syscall(struct pt_regs *regs)
 	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
 	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
 	    nr != NO_SYSCALL) {
-		if (nr >= 0 && nr < NR_syscalls) {
-			nr = array_index_nospec(nr, NR_syscalls);
-			regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
+		if (nr >= 0 && nr < count) {
+			nr = array_index_nospec(nr, count);
+			regs->user.x[0] = table[nr] ? ((syscall_t)table[nr])(regs) : -ENOSYS;
 		} else {
 			regs->user.x[0] = -ENOSYS;
 		}
@@ -247,7 +247,7 @@ resume:
 
 		switch (ev) {
 		case KW_EV_SYSCALL:
-			do_syscall(regs);
+			do_syscall(regs, sys_call_table, NR_syscalls);
 			break;
 		case KW_EV_FAULT:
 			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);

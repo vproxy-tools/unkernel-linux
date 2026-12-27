@@ -44,6 +44,12 @@ static const struct {
 #else
 		UK_ARCH_X86_64,
 #endif
+#ifdef CONFIG_KW_X64_ABI
+		UK_IMG_FLAG_USER_ABI_X64 |
+#endif
+#ifdef KW_NO_EMU
+		UK_IMG_FLAG_NO_EMU |
+#endif
 		UK_IMG_FLAG_NATIVE |
 		UK_IMG_FLAG_HOST_FILE |
 		(IS_ENABLED(CONFIG_INET) ? UK_IMG_FLAG_HOST_SOCKET : 0) |

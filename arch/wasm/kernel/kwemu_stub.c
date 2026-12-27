@@ -4,6 +4,7 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <asm/kw_emu.h>
+#include <asm/kwprof.h>
 
 void kw_cpu_init(struct kw_cpu *cpu)
 {

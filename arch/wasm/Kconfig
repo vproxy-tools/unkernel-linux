@@ -18,7 +18,7 @@ config WASM
 	# arm64 user ABI: clone(flags, newsp, ptid, tls, ctid), as on arm64.
 	# arm64's other ABI selects are for compat (AArch32) or BTI/GNU
 	# property notes, which this port does not have.
-	select CLONE_BACKWARDS
+	select CLONE_BACKWARDS if !KW_X64_ABI
 	# seccomp filters see AUDIT_ARCH_AARCH64 and arm64's syscall numbers.
 	select HAVE_ARCH_SECCOMP_FILTER
 	# ptrace's regsets (arm64's), PTRACE_GET_SYSCALL_INFO, /proc/PID/syscall
@@ -59,6 +59,11 @@ config KW_NATIVE
 	select XXHASH
 	imply PAGE_REPORTING
 	def_bool "$(KW_NATIVE)" = "x86_64" || "$(KW_NATIVE)" = "aarch64"
+
+# The emulator consumes the arm64 ABI even on x86-64 hosts. Only a
+# native-only x86-64 build can use x86-64 UAPI types throughout the VFS.
+config KW_X64_ABI
+	def_bool "$(KW_NATIVE)" = "x86_64" && "$(KWEMU)" = ""
 
 # One instance of the kernel module per CPU, each on its own host thread
 # (a worker), all on one shared memory (KW_SHARED_MEMORY in the arch

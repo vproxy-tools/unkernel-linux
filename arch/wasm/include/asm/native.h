@@ -100,6 +100,7 @@ struct timespec64;
 int uk_native_poll(struct pollfd *fds, unsigned int count, struct timespec64 *end);
 int uk_native_select(int n, unsigned long *sets, const bool *present,
 		     struct timespec64 *end);
+void *uk_native_epoll_put(void *dst, u32 events, u64 data);
 int uk_native_epoll_wait(int fd, struct epoll_event *events, int count,
 			 struct timespec64 *end);
 struct filename;

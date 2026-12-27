@@ -165,9 +165,9 @@ static noinline_for_stack long native_messages(struct native_task *n, struct ukn
 					       struct ukn_slot *slot, int nr, bool *push_meta)
 {
 	struct ukn_msg *wire = &slot->msg;
-	bool send = nr == __NR_sendmsg || nr == __NR_sendmmsg;
-	bool batch = nr == __NR_sendmmsg || nr == __NR_recvmmsg;
-	bool timed = nr == __NR_recvmmsg && wire->timeout.timed;
+	bool send = nr == NATIVE_NR(sendmsg) || nr == NATIVE_NR(sendmmsg);
+	bool batch = nr == NATIVE_NR(sendmmsg) || nr == NATIVE_NR(recvmmsg);
+	bool timed = nr == NATIVE_NR(recvmmsg) && wire->timeout.timed;
 	unsigned int count = batch ? (u32)READ_ONCE(slot->args[2]) : 1;
 	unsigned int flags = READ_ONCE(slot->args[batch ? 3 : 2]);
 	unsigned int done = 0;
@@ -187,7 +187,7 @@ static noinline_for_stack long native_messages(struct native_task *n, struct ukn
 		return -EOPNOTSUPP;
 	if (timed && poll_select_set_timeout(&end, wire->timeout.sec, wire->timeout.nsec))
 		return -EINVAL;
-	if (nr == __NR_sendmmsg)
+	if (nr == NATIVE_NR(sendmmsg))
 		count = min_t(unsigned int, count, UIO_MAXIOV);
 
 	/* Keep the same socket across every user copy, even if a sibling
@@ -201,7 +201,7 @@ static noinline_for_stack long native_messages(struct native_task *n, struct ukn
 		return -ENOTSOCK;
 	if (!native_message_socket(sock))
 		return -EOPNOTSUPP;
-	if (nr == __NR_recvmmsg && !(flags & MSG_ERRQUEUE)) {
+	if (nr == NATIVE_NR(recvmmsg) && !(flags & MSG_ERRQUEUE)) {
 		err = sock_error(sock->sk);
 		if (err)
 			return err;
@@ -227,11 +227,11 @@ static noinline_for_stack long native_messages(struct native_task *n, struct ukn
 			err = -EINTR;
 			break;
 		}
-		if (nr == __NR_sendmmsg) {
+		if (nr == NATIVE_NR(sendmmsg)) {
 			if (done + 1 < count)
 				call_flags |= MSG_BATCH;
 			call_flags |= wire->flags & MSG_EOR;
-		} else if (nr == __NR_recvmmsg) {
+		} else if (nr == NATIVE_NR(recvmmsg)) {
 			call_flags &= ~MSG_WAITFORONE;
 		}
 		bytes = native_message_one(sock, slot, send, call_flags, req->result);

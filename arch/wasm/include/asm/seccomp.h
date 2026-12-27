@@ -10,8 +10,13 @@
 
 #include <asm-generic/seccomp.h>
 
-#define SECCOMP_ARCH_NATIVE		AUDIT_ARCH_AARCH64
 #define SECCOMP_ARCH_NATIVE_NR		NR_syscalls
+#ifdef CONFIG_KW_X64_ABI
+#define SECCOMP_ARCH_NATIVE		AUDIT_ARCH_X86_64
+#define SECCOMP_ARCH_NATIVE_NAME	"x86_64"
+#else
+#define SECCOMP_ARCH_NATIVE		AUDIT_ARCH_AARCH64
 #define SECCOMP_ARCH_NATIVE_NAME	"aarch64"
+#endif
 
 #endif /* _ASM_WASM_SECCOMP_H */

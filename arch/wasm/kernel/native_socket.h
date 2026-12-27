@@ -42,18 +42,18 @@ static long native_socket_name(struct native_task *n, struct ukn_slot *slot, int
 	sock = sock_from_file(fd_file(ref));
 	if (!sock)
 		return -ENOTSOCK;
-	if (nr == __NR_bind || nr == __NR_connect) {
+	if (nr == NATIVE_NR(bind) || nr == NATIVE_NR(connect)) {
 		int len = READ_ONCE(slot->sock.addrlen);
 
 		if (len < 0 || len > sizeof(addr) || len != (int)READ_ONCE(slot->args[2]))
 			return -EINVAL;
 		memcpy(&addr, slot->sock.addr, len);
-		if (nr == __NR_bind)
+		if (nr == NATIVE_NR(bind))
 			return __sys_bind_socket(sock, &addr, len);
 		return connect_socket(sock, &addr, len, sock->file->f_flags);
 	}
 
-	if (nr == __NR_getsockname)
+	if (nr == NATIVE_NR(getsockname))
 		ret = kernel_getsockname(sock, (struct sockaddr *)&addr);
 	else
 		ret = kernel_getpeername(sock, (struct sockaddr *)&addr);
@@ -84,12 +84,12 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 {
 	struct sockaddr_storage addr = {};
 	int addrlen = sizeof(addr);
-	bool accept = nr != __NR_socket;
+	bool accept = nr != NATIVE_NR(socket);
 	bool peer = accept && READ_ONCE(slot->args[1]);
 	int first = READ_ONCE(slot->args[0]); /* socket family or listening fd */
 	int type = READ_ONCE(slot->args[1]);
 	int protocol = READ_ONCE(slot->args[2]);
-	int flags = nr == __NR_accept4 ? (int)READ_ONCE(slot->args[3]) : 0;
+	int flags = nr == NATIVE_NR(accept4) ? (int)READ_ONCE(slot->args[3]) : 0;
 	struct file *listener = NULL, *file;
 	long fd, ret;
 
@@ -222,7 +222,7 @@ static long native_socket_option(struct native_task *n, const struct ukn_request
 		return -ENOTSOCK;
 	if (!native_socket_option_allowed(sock, level, name))
 		return -ENOPROTOOPT;
-	if (nr == __NR_setsockopt) {
+	if (nr == NATIVE_NR(setsockopt)) {
 		if ((int)READ_ONCE(slot->args[4]) != cap || req->input_len != cap)
 			return -EINVAL;
 		return do_sock_setsockopt(sock, false, level, name,
@@ -248,7 +248,7 @@ static long native_socket_io(struct native_task *n, struct ukn_request *req,
 			     struct ukn_slot *slot, struct ukn_response *resp,
 			     int nr, bool *push_meta)
 {
-	bool send = nr == __NR_sendto;
+	bool send = nr == NATIVE_NR(sendto);
 	bool address = READ_ONCE(slot->args[4]);
 	unsigned int flags = READ_ONCE(slot->args[3]);
 	size_t orig_len = READ_ONCE(slot->args[2]);
@@ -374,39 +374,42 @@ static long native_socket_call(struct native_task *n, struct ukn_request *req,
 	if (req->result < 0)
 		return req->result;
 	switch (nr) {
-	case __NR_pipe2:
-	case __NR_socketpair:
+#ifdef __x86_64__
+	case NATIVE_NR(pipe):
+#endif
+	case NATIVE_NR(pipe2):
+	case NATIVE_NR(socketpair):
 		ret = native_pair(n, req, slot, nr);
 		break;
-	case __NR_socket:
-	case __NR_accept:
-	case __NR_accept4:
+	case NATIVE_NR(socket):
+	case NATIVE_NR(accept):
+	case NATIVE_NR(accept4):
 		ret = native_socket_install(n, req, slot, nr);
 		break;
-	case __NR_bind:
-	case __NR_connect:
-	case __NR_getsockname:
-	case __NR_getpeername:
+	case NATIVE_NR(bind):
+	case NATIVE_NR(connect):
+	case NATIVE_NR(getsockname):
+	case NATIVE_NR(getpeername):
 		ret = native_socket_name(n, slot, nr, push_meta);
 		break;
-	case __NR_listen:
-	case __NR_shutdown:
-	case __NR_setns:
+	case NATIVE_NR(listen):
+	case NATIVE_NR(shutdown):
+	case NATIVE_NR(setns):
 		ret = native_syscall(n, nr, READ_ONCE(slot->args[0]),
 				     (u32)READ_ONCE(slot->args[1]), 0, 0);
 		break;
-	case __NR_getsockopt:
-	case __NR_setsockopt:
+	case NATIVE_NR(getsockopt):
+	case NATIVE_NR(setsockopt):
 		ret = native_socket_option(n, req, slot, resp, nr);
 		break;
-	case __NR_sendmsg:
-	case __NR_recvmsg:
-	case __NR_sendmmsg:
-	case __NR_recvmmsg:
+	case NATIVE_NR(sendmsg):
+	case NATIVE_NR(recvmsg):
+	case NATIVE_NR(sendmmsg):
+	case NATIVE_NR(recvmmsg):
 		ret = native_messages(n, req, slot, nr, push_meta);
 		break;
-	case __NR_sendto:
-	case __NR_recvfrom:
+	case NATIVE_NR(sendto):
+	case NATIVE_NR(recvfrom):
 		ret = native_socket_io(n, req, slot, resp, nr, push_meta);
 		break;
 	default:

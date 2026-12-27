@@ -2100,12 +2100,12 @@ static int ep_deliver_event(struct eventpoll *ep, struct epitem *epi,
 	if (!revents)
 		return 0;
 
-	if (kernel_events) {
-		**uevents = (struct epoll_event){ .events = revents, .data = epi->event.data };
-		next = *uevents + 1;
-	} else {
+#ifdef CONFIG_KW_NATIVE
+	if (kernel_events)
+		next = uk_native_epoll_put(*uevents, (__force u32)revents, epi->event.data);
+	else
+#endif
 		next = epoll_put_uevent(revents, epi->event.data, *uevents);
-	}
 	if (!next) {
 		/*
 		 * copy_to_user() faulted: put the item back so

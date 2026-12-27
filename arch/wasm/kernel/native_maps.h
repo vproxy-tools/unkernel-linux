@@ -177,7 +177,7 @@ static long native_read_fault(struct native_task *n, const struct ukn_request *r
 	size_t done = 0;
 	ssize_t ret = 0;
 
-	if (req->nr != (NATIVE_APP_ARCH == UKN_X86_64 ? 9 : __NR_mmap) ||
+	if (req->nr != NATIVE_NR(mmap) ||
 	    pos < 0 || !PAGE_ALIGNED(pos) || pos > MAX_LFS_FILESIZE - PAGE_SIZE)
 		return -EINVAL;
 	scoped_guard(mutex, &native_map_lock) {

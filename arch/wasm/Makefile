@@ -2,8 +2,11 @@
 
 KBUILD_DEFCONFIG := kw_defconfig
 
-# User mode is arm64.
+ifeq ($(KW_NATIVE):$(KWEMU),x86_64:)
+UTS_MACHINE := x86_64
+else
 UTS_MACHINE := aarch64
+endif
 
 KCFLAGS += -nostdlib -fno-builtin
 ifneq ($(filter x86_64 aarch64,$(KW_NATIVE)),)
