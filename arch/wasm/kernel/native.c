@@ -51,6 +51,7 @@ static const struct {
 		UK_IMG_FLAG_NO_EMU |
 #else
 		UK_IMG_FLAG_KWBOX |
+		UK_IMG_FLAG_NATIVE_LIB |
 #endif
 		UK_IMG_FLAG_NATIVE |
 		UK_IMG_FLAG_HOST_FILE |

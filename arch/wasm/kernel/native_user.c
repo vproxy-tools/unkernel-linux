@@ -3175,7 +3175,8 @@ static long native_open(struct native_task *n, struct ukn_request *req, struct u
 
 	if (req->result < 0)
 		return req->result;
-	if (req->result || req->input_len <= prefix || req->input_len > prefix + PATH_MAX)
+	if (req->result > UKN_OPEN_LIBRARY || req->input_len <= prefix ||
+	    req->input_len > prefix + PATH_MAX)
 		return -EINVAL;
 	if (strict) {
 		u64 size = READ_ONCE(slot->args[3]);
@@ -3206,7 +3207,8 @@ static long native_open(struct native_task *n, struct ukn_request *req, struct u
 	 * the guest proxy mm. Request only this process's memory accounting.
 	 */
 	if (!strcmp(path, "/proc/self/smaps") ||
-	    (!uk_native_has_rootfs() && ukn_runtime_path(NATIVE_APP_ARCH, path))) {
+	    (!uk_native_has_rootfs() && (req->result == UKN_OPEN_LIBRARY ||
+					 ukn_runtime_path(NATIVE_APP_ARCH, path)))) {
 		struct file *file;
 
 		if (strict && how.mode)
