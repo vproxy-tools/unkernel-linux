@@ -1281,6 +1281,9 @@ struct vfsmount *vfs_create_mount(struct fs_context *fc)
 	if (fc->sb_flags & SB_KERNMOUNT)
 		mnt->mnt.mnt_flags = MNT_INTERNAL;
 
+#ifdef CONFIG_KW_NATIVE
+	mnt->mnt_kw_exec = fc->kw_exec;
+#endif
 	setup_mnt(mnt, fc->root);
 
 	return &mnt->mnt;
@@ -1348,6 +1351,9 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 
 	mnt->mnt.mnt_flags = READ_ONCE(old->mnt.mnt_flags) &
 			     ~MNT_INTERNAL_FLAGS;
+#ifdef CONFIG_KW_NATIVE
+	mnt->mnt_kw_exec = old->mnt_kw_exec;
+#endif
 	mnt->mnt_t_flags = old->mnt_t_flags & T_UNBINDABLE;
 
 	if (flag & (CL_SLAVE | CL_PRIVATE))

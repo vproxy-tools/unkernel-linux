@@ -81,6 +81,7 @@
 #include "internal.h"
 #include "kwfile.h"
 #ifdef CONFIG_KW_NATIVE
+#include "mount.h"
 #include <asm/native.h>
 #include <linux/elf.h>
 #endif
@@ -1803,14 +1804,9 @@ static int search_binary_handler(struct linux_binprm *bprm)
 	 * another binfmt after the selected native loader rejects an ELF.
 	 */
 	if (!memcmp(bprm->buf, ELFMAG, SELFMAG)) {
-		u64 token = kwfile_native_token(bprm->file);
-
-		if (token)
-			return uk_native_exec(bprm, token);
-		if (uk_native_only_enabled())
-			return uk_native_exec_memfd(bprm);
-		if (uk_native_exec_blocked(bprm))
-			return -EOPNOTSUPP;
+		retval = uk_native_handle_elf(bprm, real_mount(bprm->file->f_path.mnt)->mnt_kw_exec);
+		if (retval <= 0)
+			return retval;
 	}
 #endif
 
@@ -2091,11 +2087,23 @@ int uk_native_kernel_exec_kwbox(void)
 	};
 	struct linux_binprm *bprm;
 	struct file *file;
+	size_t size = 0;
+	const void *image = uk_boot_kwbox_image(&size);
 	int retval;
 
-	file = shmem_file_setup("kwbox", 0, EMPTY_VMA_FLAGS);
+	file = shmem_file_setup("kwbox", size, EMPTY_VMA_FLAGS);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
+	if (image) {
+		loff_t pos = 0;
+		ssize_t n = kernel_write(file, image, size, &pos);
+
+		free_reserved_area((void *)image, (void *)image + PAGE_ALIGN(size), -1, NULL);
+		if (n != size) {
+			fput(file);
+			return n < 0 ? n : -EIO;
+		}
+	}
 	retval = deny_write_access(file);
 	if (retval) {
 		fput(file);
@@ -2130,6 +2138,14 @@ int uk_native_kernel_exec_kwbox(void)
 	retval = copy_strings_kernel(bprm->argc, argv, bprm);
 	if (retval < 0)
 		goto out_free;
+
+	/* A Hybrid root starts the AArch64 image through the ordinary ELF
+	 * loader. Native-Only hands the reserved image token to the host.
+	 */
+	if (size) {
+		retval = bprm_execve(bprm);
+		goto out_free;
+	}
 
 	retval = prepare_bprm_creds(bprm);
 	if (retval)

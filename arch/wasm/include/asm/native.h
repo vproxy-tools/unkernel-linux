@@ -25,6 +25,8 @@ void uk_boot_drain_stdio(void);
 bool uk_poweroff_on_init_exit(void);
 void __noreturn wasm_halt_status(int code, int status);
 void __noreturn uk_native_init_exit(int status);
+bool uk_boot_kwbox(void);
+const void *uk_boot_kwbox_image(size_t *size);
 int uk_native_kernel_exec_kwbox(void);
 int uk_native_mount(const char *dev_name, const char *dir_name,
 		    const char *type, unsigned long flags, const char *data);
@@ -61,7 +63,13 @@ struct pollfd;
 bool uk_native_proxy_enabled(void);
 bool uk_native_exec_blocked(const struct linux_binprm *bprm);
 int uk_native_exec(struct linux_binprm *bprm, u64 token);
-int uk_native_exec_memfd(struct linux_binprm *bprm);
+enum kw_exec_policy {
+	KW_EXEC_DEFAULT,
+	KW_EXEC_AUTO,
+	KW_EXEC_NATIVE,
+	KW_EXEC_EMU,
+};
+int uk_native_handle_elf(struct linux_binprm *bprm, enum kw_exec_policy policy);
 int uk_native_prepare_emulation(struct linux_binprm *bprm);
 void uk_native_wait_exit(void);
 void uk_native_exit(void);

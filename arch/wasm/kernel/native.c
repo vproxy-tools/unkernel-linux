@@ -49,6 +49,8 @@ static const struct {
 #endif
 #ifdef KW_NO_EMU
 		UK_IMG_FLAG_NO_EMU |
+#else
+		UK_IMG_FLAG_KWBOX |
 #endif
 		UK_IMG_FLAG_NATIVE |
 		UK_IMG_FLAG_HOST_FILE |
@@ -183,7 +185,7 @@ bool uk_poweroff_on_init_exit(void)
 {
 	const char *action = uk_boot_option("init_exit");
 
-	return action ? !strcmp(action, "poweroff") : uk_native_only_enabled();
+	return action ? !strcmp(action, "poweroff") : uk_boot_kwbox();
 }
 
 s64 uk_host_file(struct uk_host_file_req *req)
@@ -408,10 +410,23 @@ void __init wasm_setup_cmdline(void)
 	strscpy(boot_command_line, cmd, len);
 }
 
+bool uk_boot_kwbox(void)
+{
+	return uk_native_only_enabled() || (boot.flags & UK_BOOT_FLAG_KWBOX);
+}
+
+const void *uk_boot_kwbox_image(size_t *size)
+{
+	if (!(boot.flags & UK_BOOT_FLAG_KWBOX))
+		return NULL;
+	*size = boot.initrd_size;
+	return uk_gpa_to_ptr(boot.initrd_gpa, *size);
+}
+
 #ifdef CONFIG_BLK_DEV_INITRD
 void __init wasm_load_initrd(void)
 {
-	if (!boot.initrd_size)
+	if (!boot.initrd_size || (boot.flags & UK_BOOT_FLAG_KWBOX))
 		return;
 	initrd_start = (unsigned long)uk_gpa_to_ptr(boot.initrd_gpa, boot.initrd_size);
 	initrd_end = initrd_start + boot.initrd_size;
@@ -422,6 +437,13 @@ void __init wasm_load_initrd(void)
 
 void __init uk_native_reserve(void)
 {
+	/* An exported root can use the boot payload slot for a single ELF.
+	 * Do not hand it to the initramfs unpacker.
+	 */
+	if ((boot.flags & UK_BOOT_FLAG_KWBOX) &&
+	    (!boot.initrd_size || !boot.initrd_gpa ||
+	     memblock_reserve(boot.initrd_gpa, PAGE_ALIGN(boot.initrd_size))))
+		panic("Cannot reserve kwbox image");
 	if (boot.boot_spec_gpa && boot.boot_spec_size) {
 		if (memblock_reserve(boot.boot_spec_gpa, PAGE_ALIGN(boot.boot_spec_size)))
 			panic("Cannot reserve native boot_spec");

@@ -26,6 +26,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/irq-entry-common.h>
+#include <linux/magic.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
@@ -1474,7 +1475,7 @@ static int uk_native_exec_common(struct linux_binprm *bprm, u64 token, size_t im
 	if (!image_len && token == UKN_TOKEN_KWBOX) {
 		if (!uk_native_only_enabled() || reexec)
 			return -EPERM;
-	} else {
+	} else if (!image_len) {
 		rc = native_validate(bprm);
 		if (rc)
 			return rc;
@@ -1687,7 +1688,7 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
 	return uk_native_exec_common(bprm, token, 0);
 }
 
-int uk_native_exec_memfd(struct linux_binprm *bprm)
+static int uk_native_exec_memfd(struct linux_binprm *bprm)
 {
 	void *img __free(kvfree) = NULL;
 	u64 *paddrs = NULL;
@@ -1695,8 +1696,10 @@ int uk_native_exec_memfd(struct linux_binprm *bprm)
 	size_t n_pages, list_bytes, i;
 	long rc;
 
-	if (!uk_native_only_enabled() || !uk_native_proxy_enabled() ||
-	    bprm->loader || bprm->have_execfd)
+	/* Never turn a non-executable host export into a fresh executable. */
+	if (kwfile_is_host(bprm->file) || path_noexec(&bprm->file->f_path))
+		return -EACCES;
+	if (!uk_native_proxy_enabled() || bprm->loader || bprm->have_execfd)
 		return -ENOEXEC;
 	rc = native_validate(bprm);
 	if (rc)
@@ -1734,6 +1737,58 @@ int uk_native_exec_memfd(struct linux_binprm *bprm)
 				   (size_t)size);
 	free_pages_exact(paddrs, list_bytes);
 	return (int)rc;
+}
+
+/* Only a positive result continues through the guest ELF loader. Once
+ * selected, the native loader owns the result, including -ENOEXEC.
+ */
+int uk_native_handle_elf(struct linux_binprm *bprm, enum kw_exec_policy policy)
+{
+	struct file *file = bprm->file;
+	const struct super_block *sb = file_inode(file)->i_sb;
+	u64 token = kwfile_native_token(file);
+	bool native = test_thread_flag(TIF_KW_NATIVE);
+	struct elfhdr eh;
+
+	if (path_noexec(&file->f_path))
+		return -EACCES;
+	memcpy(&eh, bprm->buf, sizeof(eh));
+	if (policy == KW_EXEC_DEFAULT) {
+		/* A plain host export is for emulation. An executable export
+		 * is strict even when the caller is an emulated process.
+		 */
+		if (kwfile_is_host(file))
+			policy = token ? KW_EXEC_NATIVE : KW_EXEC_EMU;
+		else if (uk_native_only_enabled())
+			policy = KW_EXEC_NATIVE;
+		else if (native && (sb->s_magic == EXT4_SUPER_MAGIC ||
+				    sb->s_magic == V9FS_MAGIC ||
+				    (sb->s_magic == TMPFS_MAGIC && !strcmp(sb->s_type->name, "tmpfs"))))
+			policy = KW_EXEC_AUTO;
+		else
+			policy = KW_EXEC_EMU;
+	}
+	if (policy == KW_EXEC_AUTO) {
+		/* On arm64 both loaders accept the same ELF. Keep the caller's
+		 * mode. On x86-64 the ELF machine disambiguates the loaders.
+		 */
+		if (uk_native_only_enabled() ||
+		    (NATIVE_APP_ARCH == UKN_AARCH64 ? native && eh.e_machine == EM_AARCH64 :
+						 eh.e_machine == EM_X86_64))
+			policy = KW_EXEC_NATIVE;
+		else
+			policy = KW_EXEC_EMU;
+	}
+	if (policy == KW_EXEC_NATIVE) {
+		if (token)
+			return uk_native_exec(bprm, token);
+		return uk_native_exec_memfd(bprm);
+	}
+	if (uk_native_only_enabled())
+		return -EACCES;
+	if (uk_native_exec_blocked(bprm))
+		return -EOPNOTSUPP;
+	return 1;
 }
 
 struct native_proc_counts {

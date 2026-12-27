@@ -21,6 +21,9 @@
 #include <linux/user_namespace.h>
 #include <net/net_namespace.h>
 #include <asm/sections.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 #include "mount.h"
 #include "internal.h"
 
@@ -128,6 +131,26 @@ int vfs_parse_fs_param(struct fs_context *fc, struct fs_parameter *param)
 		 */
 		return ret;
 
+#ifdef CONFIG_KW_NATIVE
+	/* Only launch policy is selected here. A host export still has to
+	 * grant native execution, and MS_NOEXEC always takes precedence.
+	 */
+	if (!strcmp(param->key, "kwexec") &&
+	    (!strcmp(fc->fs_type->name, "tmpfs") || !strcmp(fc->fs_type->name, "kwfilefs"))) {
+		if (fc->purpose != FS_CONTEXT_FOR_MOUNT || fc->kw_exec ||
+		    param->type != fs_value_is_string)
+			return -EINVAL;
+		if (!strcmp(param->string, "auto"))
+			fc->kw_exec = KW_EXEC_AUTO;
+		else if (!strcmp(param->string, "native"))
+			fc->kw_exec = KW_EXEC_NATIVE;
+		else if (!strcmp(param->string, "emu"))
+			fc->kw_exec = KW_EXEC_EMU;
+		else
+			return -EINVAL;
+		return 0;
+	}
+#endif
 	if (fc->ops->parse_param) {
 		ret = fc->ops->parse_param(fc, param);
 		if (ret != -ENOPARAM)

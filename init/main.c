@@ -1592,11 +1592,11 @@ static int __ref kernel_init(void *unused)
 	do_sysctl_args();
 
 #ifdef CONFIG_KW_NATIVE
-	if (uk_native_only_enabled()) {
+	if (uk_boot_kwbox()) {
 		ret = uk_native_kernel_exec_kwbox();
 		if (!ret)
 			return 0;
-		panic("Native-Only kwbox init failed (error %d).", ret);
+		panic("kwbox init failed (error %d).", ret);
 	}
 #endif
 
