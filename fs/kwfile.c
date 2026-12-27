@@ -643,7 +643,7 @@ static int kwfile_permission(struct filename *name, struct file *file, int flags
 	umode_t bits;
 	int rc;
 
-	if (!uk_native_only_enabled() || capable(CAP_DAC_OVERRIDE))
+	if (capable(CAP_DAC_OVERRIDE))
 		return 0;
 	rc = kwfile_stat(name, file, flags, &st);
 	if (rc)
@@ -662,7 +662,7 @@ static int kwfile_parent_write(struct filename *name)
 	struct filename parent = { .kw_dir = name->kw_dir };
 	char *path __free(kfree) = NULL;
 
-	if (!uk_native_only_enabled() || capable(CAP_DAC_OVERRIDE))
+	if (capable(CAP_DAC_OVERRIDE))
 		return 0;
 	/* A trailing slash still names the leaf being created. */
 	slash = name->kw_path + strlen(name->kw_path);
@@ -686,7 +686,7 @@ int kwfile_chmod(struct filename *name, struct file *file, umode_t mode, int fla
 		.flags = (flags & AT_SYMLINK_NOFOLLOW) ? UK_FILE_NOFOLLOW : 0,
 		.mode = mode & S_IALLUGO,
 	};
-	if (uk_native_only_enabled() && !capable(CAP_FOWNER)) {
+	if (!capable(CAP_FOWNER)) {
 		struct kstat st;
 		int rc = kwfile_stat(name, file, flags, &st);
 
@@ -718,7 +718,7 @@ int kwfile_chown(struct filename *name, struct file *file, uid_t user, gid_t gro
 	if ((user != (uid_t)-1 && !uid_valid(uid)) ||
 	    (group != (gid_t)-1 && !gid_valid(gid)))
 		return -EINVAL;
-	if (uk_native_only_enabled() && !capable(CAP_CHOWN)) {
+	if (!capable(CAP_CHOWN)) {
 		struct kstat st;
 		int rc = kwfile_stat(name, file, flags, &st);
 
@@ -975,7 +975,8 @@ static ssize_t kwfile_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	if (!len)
 		return 0;
-	if (!is_sync_kiocb(iocb) || (!user_backed_iter(from) && !iov_iter_is_kvec(from)) ||
+	if (!is_sync_kiocb(iocb) ||
+	    (!user_backed_iter(from) && !iov_iter_is_kvec(from) && !iov_iter_is_bvec(from)) ||
 	    (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT | IOCB_ATOMIC)))
 		return -EOPNOTSUPP;
 	if (append) {
@@ -1318,8 +1319,8 @@ static int kwfile_iterate(struct file *file, struct dir_context *ctx)
 }
 
 /* ELF PT_LOAD and dynamic loaders only need private mappings. Let the
- * normal file fault and COW paths do the work. Each open has its own
- * mapping, with no dirty pages or shared writeback to the host.
+ * normal file fault and COW paths do the work. The page cache is
+ * read-only; writes always go to the host.
  */
 static int kwfile_read_folio(struct file *file, struct folio *folio)
 {
@@ -1367,20 +1368,14 @@ static int kwfile_mmap_prepare(struct vm_area_desc *desc)
 		return rc;
 	if (!S_ISREG(st.mode))
 		return -ENODEV;
+	/* All opens (including hard links) share an inode for locking. A
+	 * native MAP_SHARED store can bypass this cache entirely. Refault
+	 * clean pages on a new private mapping, preserving private COW.
+	 */
+	if (READ_ONCE(desc->file->f_mapping->nrpages))
+		truncate_inode_pages(desc->file->f_mapping, 0);
 	i_size_write(file_inode(desc->file), st.size);
 	return generic_file_mmap_prepare(desc);
-}
-
-/* Only Native-Only exports support feeding a pipe from a host file.
- * Keep Hybrid's existing rejection of cross-provider transfers.
- */
-static ssize_t kwfile_splice_read(struct file *file, loff_t *pos,
-				   struct pipe_inode_info *pipe, size_t len,
-				   unsigned int flags)
-{
-	if (!uk_native_only_enabled())
-		return -EINVAL;
-	return copy_splice_read(file, pos, pipe, len, flags);
 }
 
 static const struct file_operations kwfile_ops = {
@@ -1388,7 +1383,8 @@ static const struct file_operations kwfile_ops = {
 	.release = kwfile_release,
 	.fsync = kwfile_fsync,
 	.read_iter = kwfile_read_iter,
-	.splice_read = kwfile_splice_read,
+	.splice_read = copy_splice_read,
+	.splice_write = iter_file_splice_write,
 	.write_iter = kwfile_write_iter,
 	.fallocate = kwfile_fallocate,
 	.llseek = kwfile_seek,
@@ -1471,11 +1467,15 @@ static struct file *kwfile_description(struct kwfile *kf, struct vfsmount *mnt,
 
 	if (!mnt)
 		return anon_inode_create_getfile("[kwfile]", &kwfile_ops, kf, flags, NULL);
-	if (uk_native_only_enabled() && reg_token) {
+	if (reg_token) {
 		inode = kwfile_reg_inode(mnt->mnt_sb, reg_token);
-		if (IS_ERR(inode))
+		if (IS_ERR(inode) && PTR_ERR(inode) != -EOPNOTSUPP)
 			return ERR_CAST(inode);
 	} else {
+		inode = NULL;
+	}
+	/* Providers without stat cannot supply a stable lock identity. */
+	if (IS_ERR_OR_NULL(inode)) {
 		inode = new_inode_pseudo(mnt->mnt_sb);
 		if (!inode)
 			return ERR_PTR(-ENOMEM);
@@ -1611,7 +1611,7 @@ static int kwfile_search(struct file *base, const char *p, const char *q)
 	char *path __free(kfree) = NULL;
 	struct filename dir = { .kw_dir = base };
 
-	if (!uk_native_only_enabled() || capable(CAP_DAC_OVERRIDE))
+	if (capable(CAP_DAC_OVERRIDE))
 		return 0;
 	while (q > p && q[-1] == '/')
 		q--;
@@ -2203,7 +2203,7 @@ int kwfile_access(struct filename *name, int mode, int flags)
 	if ((mode & MAY_WRITE) && __mnt_is_readonly(name->kw_root.mnt ?:
 						    kwfile_root(name->kw_dir)->mnt))
 		return -EROFS;
-	if (uk_native_only_enabled() && !capable(CAP_DAC_OVERRIDE))
+	if (!capable(CAP_DAC_OVERRIDE))
 		return kwfile_permission(name, NULL, flags, mode);
 	if (flags & AT_EACCESS)
 		req.flags |= UK_FILE_EACCESS;

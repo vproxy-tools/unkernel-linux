@@ -19,6 +19,9 @@
 #include <linux/pid_namespace.h>
 #include <linux/user_namespace.h>
 #include <linux/uaccess.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native.h>
+#endif
 
 int file_caps_enabled = 1;
 
@@ -125,29 +128,10 @@ static inline int cap_get_target_pid(pid_t pid, kernel_cap_t *pEp,
 	return ret;
 }
 
-/**
- * sys_capget - get the capabilities of a given process.
- * @header: pointer to struct that contains capability version and
- *	target pid data
- * @dataptr: pointer to struct that contains the effective, permitted,
- *	and inheritable capabilities that are returned
- *
- * Returns 0 on success and < 0 on error.
- */
-SYSCALL_DEFINE2(capget, cap_user_header_t, header, cap_user_data_t, dataptr)
+static int cap_get_data(pid_t pid, struct __user_cap_data_struct *kdata)
 {
-	int ret = 0;
-	pid_t pid;
-	unsigned tocopy;
 	kernel_cap_t pE, pI, pP;
-	struct __user_cap_data_struct kdata[2];
-
-	ret = cap_validate_magic(header, &tocopy);
-	if ((dataptr == NULL) || (ret != 0))
-		return ((dataptr == NULL) && (ret == -EINVAL)) ? 0 : ret;
-
-	if (get_user(pid, &header->pid))
-		return -EFAULT;
+	int ret;
 
 	if (pid < 0)
 		return -EINVAL;
@@ -164,6 +148,35 @@ SYSCALL_DEFINE2(capget, cap_user_header_t, header, cap_user_data_t, dataptr)
 	kdata[0].effective   = pE.val; kdata[1].effective   = pE.val >> 32;
 	kdata[0].permitted   = pP.val; kdata[1].permitted   = pP.val >> 32;
 	kdata[0].inheritable = pI.val; kdata[1].inheritable = pI.val >> 32;
+	return 0;
+}
+
+/**
+ * sys_capget - get the capabilities of a given process.
+ * @header: pointer to struct that contains capability version and
+ *	target pid data
+ * @dataptr: pointer to struct that contains the effective, permitted,
+ *	and inheritable capabilities that are returned
+ *
+ * Returns 0 on success and < 0 on error.
+ */
+SYSCALL_DEFINE2(capget, cap_user_header_t, header, cap_user_data_t, dataptr)
+{
+	int ret = 0;
+	pid_t pid;
+	unsigned tocopy;
+	struct __user_cap_data_struct kdata[2];
+
+	ret = cap_validate_magic(header, &tocopy);
+	if ((dataptr == NULL) || (ret != 0))
+		return ((dataptr == NULL) && (ret == -EINVAL)) ? 0 : ret;
+
+	if (get_user(pid, &header->pid))
+		return -EFAULT;
+
+	ret = cap_get_data(pid, kdata);
+	if (ret)
+		return ret;
 
 	/*
 	 * Note, in the case, tocopy < _KERNEL_CAPABILITY_U32S,
@@ -195,6 +208,46 @@ static kernel_cap_t mk_kernel_cap(u32 low, u32 high)
 	return (kernel_cap_t) { (low | ((u64)high << 32)) & CAP_VALID_MASK };
 }
 
+static int cap_set_data(const struct __user_cap_data_struct *kdata)
+{
+	kernel_cap_t inheritable, permitted, effective;
+	struct cred *new;
+	int ret;
+
+	effective   = mk_kernel_cap(kdata[0].effective,   kdata[1].effective);
+	permitted   = mk_kernel_cap(kdata[0].permitted,   kdata[1].permitted);
+	inheritable = mk_kernel_cap(kdata[0].inheritable, kdata[1].inheritable);
+
+	new = prepare_creds();
+	if (!new)
+		return -ENOMEM;
+
+	ret = security_capset(new, current_cred(),
+			      &effective, &inheritable, &permitted);
+	if (ret < 0)
+		goto error;
+
+	audit_log_capset(new, current_cred());
+
+	return commit_creds(new);
+
+error:
+	abort_creds(new);
+	return ret;
+}
+
+#ifdef CONFIG_KW_NATIVE
+/* The native proxy converts user ABI versions to two capability words. */
+int uk_native_caps(bool set, pid_t pid, struct __user_cap_data_struct *data)
+{
+	if (!set)
+		return cap_get_data(pid, data);
+	if (pid && pid != task_pid_vnr(current))
+		return -EPERM;
+	return cap_set_data(data);
+}
+#endif
+
 /**
  * sys_capset - set capabilities for a process or (*) a group of processes
  * @header: pointer to struct that contains capability version and
@@ -217,8 +270,6 @@ SYSCALL_DEFINE2(capset, cap_user_header_t, header, const cap_user_data_t, data)
 {
 	struct __user_cap_data_struct kdata[2] = { { 0, }, };
 	unsigned tocopy, copybytes;
-	kernel_cap_t inheritable, permitted, effective;
-	struct cred *new;
 	int ret;
 	pid_t pid;
 
@@ -240,26 +291,7 @@ SYSCALL_DEFINE2(capset, cap_user_header_t, header, const cap_user_data_t, data)
 	if (copy_from_user(&kdata, data, copybytes))
 		return -EFAULT;
 
-	effective   = mk_kernel_cap(kdata[0].effective,   kdata[1].effective);
-	permitted   = mk_kernel_cap(kdata[0].permitted,   kdata[1].permitted);
-	inheritable = mk_kernel_cap(kdata[0].inheritable, kdata[1].inheritable);
-
-	new = prepare_creds();
-	if (!new)
-		return -ENOMEM;
-
-	ret = security_capset(new, current_cred(),
-			      &effective, &inheritable, &permitted);
-	if (ret < 0)
-		goto error;
-
-	audit_log_capset(new, current_cred());
-
-	return commit_creds(new);
-
-error:
-	abort_creds(new);
-	return ret;
+	return cap_set_data(kdata);
 }
 
 /**

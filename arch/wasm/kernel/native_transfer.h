@@ -152,7 +152,11 @@ static long native_reply(struct native_task *n, const struct ukn_request *req,
 	struct ukn_slot *frame = n->frame;
 	bool need_meta = push_meta || resp->action == UKN_COPY_ADDR ||
 			 resp->action == UKN_MSG_OUT;
-	bool push = frame && (resp->len || need_meta);
+	/* A copy request describes the next input or destination probe.
+	 * Its length is not data to push back from the previous frame.
+	 */
+	bool push = frame && (need_meta || (resp->len && resp->action != UKN_COPY_IN &&
+					  resp->action != UKN_CHECK_OUT));
 	struct ukn_reply_arg rarg = {
 		.task = req->task,
 		.call_id = req->call_id,

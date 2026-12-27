@@ -944,8 +944,12 @@ void __noreturn do_exit(long code)
 		 */
 		if (unlikely(is_global_init(tsk))) {
 #ifdef CONFIG_KW_NATIVE
+			/* synchronize_group_exit() has committed the group status.
+			 * Zero is a valid exit_group(0), even when the last proxy
+			 * thread exited with a transport error during teardown.
+			 */
 			if (uk_native_only_enabled())
-				uk_native_init_exit(tsk->signal->group_exit_code ?: (int)code);
+				uk_native_init_exit(tsk->signal->group_exit_code);
 #endif
 			panic("Attempted to kill init! exitcode=0x%08x\n",
 				tsk->signal->group_exit_code ?: (int)code);

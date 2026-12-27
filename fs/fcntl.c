@@ -462,6 +462,9 @@ static long do_fcntl(int fd, unsigned int cmd, unsigned long arg,
 		case F_OFD_GETLK:
 		case F_OFD_SETLK:
 		case F_OFD_SETLKW:
+			if (inode_unhashed(file_inode(filp)))
+				return -EOPNOTSUPP;
+			break;
 		case F_GETLEASE:
 		case F_SETLEASE:
 			return -EOPNOTSUPP;

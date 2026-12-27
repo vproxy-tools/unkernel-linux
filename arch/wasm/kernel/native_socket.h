@@ -65,6 +65,75 @@ static long native_socket_name(struct native_task *n, struct ukn_slot *slot, int
 	return ret;
 }
 
+/* kwinit uses a pair of vsock streams on host port 1023 for stdio.
+ * A log path can lead through /dev/stderr and /proc/self/fd/2. Allow
+ * write-only opens of the caller's own output streams. Pin the original
+ * description so dup2 over stderr cannot cause a chain of forwarders.
+ */
+#define KW_STDIO_VSOCK_PORT 1023U
+
+static const struct file_operations native_stdio_fops;
+
+static int native_stdio_open(struct inode *inode, struct file *file)
+{
+	if ((file->f_flags & O_ACCMODE) != O_WRONLY)
+		return -ENXIO;
+	for (int fd = 1; fd <= 2; fd++) {
+		struct sockaddr_storage addr = {};
+		struct sockaddr_vm *peer = (void *)&addr;
+		struct socket *sock;
+		struct file *src;
+
+		CLASS(fd, ref)(fd);
+
+		if (fd_empty(ref) || file_inode(fd_file(ref)) != inode)
+			continue;
+		src = fd_file(ref);
+		if (src->f_op == &native_stdio_fops)
+			src = src->private_data;
+		sock = sock_from_file(src);
+		if (!sock || kernel_getpeername(sock, (struct sockaddr *)&addr) != sizeof(*peer) ||
+		    peer->svm_family != AF_VSOCK || peer->svm_cid != VMADDR_CID_HOST ||
+		    peer->svm_port != KW_STDIO_VSOCK_PORT)
+			continue;
+		file->private_data = get_file(src);
+		file->f_mode |= FMODE_NOWAIT;
+		return stream_open(inode, file);
+	}
+	return -ENXIO;
+}
+
+static ssize_t native_stdio_write(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct file *file = iocb->ki_filp;
+	rwf_t flags = 0;
+
+	if (file->f_flags & O_NONBLOCK || iocb->ki_flags & IOCB_NOWAIT)
+		flags |= RWF_NOWAIT;
+	if (iocb->ki_flags & IOCB_NOSIGNAL)
+		flags |= RWF_NOSIGNAL;
+	return vfs_iter_write(file->private_data, from, NULL, flags);
+}
+
+static __poll_t native_stdio_poll(struct file *file, poll_table *wait)
+{
+	return vfs_poll(file->private_data, wait) &
+	       (EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND | EPOLLERR | EPOLLHUP);
+}
+
+static int native_stdio_release(struct inode *inode, struct file *file)
+{
+	fput(file->private_data);
+	return 0;
+}
+
+static const struct file_operations native_stdio_fops = {
+	.open = native_stdio_open,
+	.write_iter = native_stdio_write,
+	.poll = native_stdio_poll,
+	.release = native_stdio_release,
+};
+
 /* The accepted file and its reserved number must stay unpublished until
  * the peer address store succeeds. Do not exit with either still held.
  */
@@ -152,6 +221,11 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 		ret = PTR_ERR(file);
 		goto release;
 	}
+	/* Set only the inode's reopen operations, before publishing the fd.
+	 * The original socket retains its normal operations throughout.
+	 */
+	if (!accept && first == AF_VSOCK && (type & SOCK_TYPE_MASK) == SOCK_STREAM)
+		file_inode(file)->i_fop = &native_stdio_fops;
 	if (peer) {
 		ret = native_addr_out(&slot->sock, &addr, addrlen);
 		if (!ret)

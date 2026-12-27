@@ -27,6 +27,8 @@ int uk_native_umount(const char *name, int flags);
 int uk_native_sethostname(const char *name, int len);
 int uk_native_setgroups(int gidsetsize, const gid_t *grouplist);
 int uk_native_getgroups(int gidsetsize, gid_t *grouplist);
+struct __user_cap_data_struct;
+int uk_native_caps(bool set, pid_t pid, struct __user_cap_data_struct *data);
 struct net;
 struct rtentry;
 int uk_native_ip_rt_ioctl(struct net *net, unsigned int cmd,

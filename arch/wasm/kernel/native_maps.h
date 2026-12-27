@@ -101,7 +101,7 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	unsigned long prot = READ_ONCE(slot->args[2]);
 	unsigned long flags = READ_ONCE(slot->args[3]);
 	unsigned int fd = READ_ONCE(slot->args[4]);
-	u64 offset = READ_ONCE(slot->args[5]);
+	u64 offset = READ_ONCE(slot->args[5]), host_token;
 	struct file *file;
 	bool noexec;
 	long ret;
@@ -119,6 +119,9 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	case MAP_PRIVATE:
 		break;
 	case MAP_SHARED:
+		if (!(prot & ~(PROT_READ | PROT_WRITE)))
+			break;
+		fallthrough;
 	case MAP_SHARED_VALIDATE:
 		return -ENODEV;
 	default:
@@ -142,26 +145,34 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	ret = security_mmap_file(file, prot, flags);
 	if (ret)
 		return ret;
-	if (uk_native_only_enabled()) {
-		u64 host_token = kwfile_host_token(file);
+	/* A direct host VMA inherits the host mount's execute policy.
+	 * Keep guest noexec mounts on mapping_mmap(), which also clears
+	 * VM_MAYEXEC to reject later mprotect(PROT_EXEC).
+	 */
+	host_token = noexec ? 0 : kwfile_host_token(file);
+	if (host_token) {
+		struct uk_native_mmap_arg marg = {
+			.token = host_token,
+			.task = n->task,
+			.id = req->id,
+			.slot = n->slot,
+			.generation = n->generation,
+			.flags = (prot & PROT_EXEC) ? 0 : UKN_MMAP_F_NOEXEC,
+		};
 
-		if (host_token) {
-			struct uk_native_mmap_arg marg = {
-				.token = host_token,
-				.task = n->task,
-				.id = req->id,
-				.slot = n->slot,
-				.generation = n->generation,
-				.flags = (prot & PROT_EXEC) ? 0 : UKN_MMAP_F_NOEXEC,
-			};
-
-			if (uk_native_stage_mmap(&marg) == 0) {
-				resp->arg = (noexec ? UKN_MMAP_F_NOEXEC : 0) |
-					    UKN_MMAP_F_HOST_BACKED;
-				return 1;
-			}
+		if ((flags & MAP_TYPE) == MAP_SHARED && (prot & PROT_WRITE)) {
+			if (!(file->f_mode & FMODE_WRITE) || IS_APPEND(file_inode(file)))
+				return -EACCES;
+			marg.flags |= UKN_MMAP_F_SHARED_WRITE;
+		}
+		if (uk_native_stage_mmap(&marg) == 0) {
+			resp->arg = UKN_MMAP_F_HOST_BACKED;
+			return 1;
 		}
 	}
+	/* Only a staged host file supplies a coherent shared mapping. */
+	if ((flags & MAP_TYPE) == MAP_SHARED)
+		return -ENODEV;
 	ret = native_register_map(n->runtime->family, file, offset);
 	if (ret > 0)
 		resp->arg = noexec ? UKN_MMAP_F_NOEXEC : 0;

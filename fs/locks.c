@@ -2303,7 +2303,7 @@ SYSCALL_DEFINE2(flock, unsigned int, fd, unsigned int, cmd)
 	CLASS(fd, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
-	/* Only regular native opens have a shared kwfile inode. */
+	/* Only regular opens with host metadata have a shared kwfile inode. */
 	if (kwfile_is_host(fd_file(f)) && inode_unhashed(file_inode(fd_file(f))))
 		return -EOPNOTSUPP;
 

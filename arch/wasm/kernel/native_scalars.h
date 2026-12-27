@@ -9,6 +9,6 @@
 	X(getegid) X(setuid) X(setgid) X(setreuid) \
 	X(setregid) X(setresuid) X(setresgid) X(setsid) \
 	X(reboot) X(fcntl) X(lseek) X(fsync) \
-	X(fdatasync) X(ftruncate) X(fchmod) X(fchown) \
+	X(fdatasync) X(flock) X(ftruncate) X(fallocate) X(fchmod) X(fchown) \
 	X(fchdir) X(umask) X(listen) X(shutdown) \
 	X(setns)
