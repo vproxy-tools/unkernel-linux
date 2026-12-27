@@ -127,6 +127,7 @@ struct native_runtime {
 	refcount_t refs;
 	struct mutex lock;
 	struct native_family *family;
+	struct native_task *exec_owner; /* protected by native_lock */
 };
 
 static struct native_runtime *native_runtime_alloc(struct native_family *family)
@@ -166,7 +167,7 @@ struct native_reexec {
 	struct mm_struct *old_mm;
 	void *map;
 	u64 blocked, ignored;
-	bool committed, root_emu;
+	bool committed, root_emu, checked_emu;
 };
 
 /*
@@ -305,7 +306,8 @@ static struct native_task *native_claim(struct native_task *creator)
 	if (binding_count >= task_limit || last_generation == U32_MAX)
 		return ERR_PTR(-EAGAIN);
 	/* No new child may appear after an image transition starts. */
-	if (creator && current->signal->native_changing)
+	if (creator && (current->signal->native_changing || creator->runtime->exec_owner ||
+			creator->exit_status >= 0))
 		return ERR_PTR(-EAGAIN);
 	ret = xa_alloc(&native_tasks, &n->slot, n, XA_LIMIT(0, task_limit - 1), GFP_ATOMIC);
 	if (ret)
@@ -686,6 +688,8 @@ static void native_detach(struct native_task *n, struct ukn_response *final)
 				sig->native_host_killed = false;
 			}
 		}
+		if (rt && rt->exec_owner == n)
+			rt->exec_owner = NULL;
 		if (sig->native_changing && owner == current)
 			native_signal_ready_locked(sig);
 	}
@@ -752,6 +756,8 @@ void uk_native_exit(void)
 static void native_finish(struct native_task *n, int status)
 {
 	n->task = 0;
+	if (n->runtime && n->runtime->exec_owner)
+		wake_up_all(&n->runtime->exec_owner->wait);
 	/* Publish group_exit with the status read by native_check_exit(). */
 	smp_store_release(&n->exit_status, status);
 	if (!n->owner)
@@ -1431,29 +1437,6 @@ static long native_continue(struct native_task *n, struct ukn_request *req, u32 
 static long native_reply(struct native_task *n, const struct ukn_request *req,
 			 struct ukn_response *resp, bool push_meta, bool push_data);
 static int native_check_cross_state(struct files_struct *files, u32 *streams_out);
-
-/* Reject Native -> EMU transitions that would kill siblings in de_thread()
- * or unshare a shared FD table before uk_native_prepare_emulation() runs.
- */
-bool uk_native_exec_blocked(const struct linux_binprm *bprm)
-{
-	struct native_task *n;
-
-	if (!test_thread_flag(TIF_KW_NATIVE))
-		return false;
-	n = native_current();
-	if (!n || !n->exec)
-		return true;
-	if (n->exec->committed)
-		return false;
-	if (memcmp(bprm->buf, ELFMAG, SELFMAG))
-		return true;
-	if (!thread_group_leader(current) || !thread_group_empty(current) ||
-	    refcount_read(&n->runtime->refs) != 1 ||
-	    atomic_read(&current->files->count) != 1)
-		return true;
-	return false;
-}
 
 static int uk_native_exec_common(struct linux_binprm *bprm, u64 token, size_t image_len)
 {

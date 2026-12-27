@@ -6,47 +6,85 @@
 #include <linux/delay.h>
 #include <linux/seccomp.h>
 
-/* Pair with Host wait_exiting_siblings(): after pthread_join() returns on the
- * Host, the exiting sibling's Guest task may still be finishing do_exit() and
- * release_task() on another vCPU. Wait briefly only when every sibling is
- * already exiting; live siblings fail immediately.
+/* Resolve scripts first. Only an EMU target needs both thread groups
+ * to be private before begin_new_exec(). A joined Host thread may still
+ * have a Guest proxy draining its EXIT event on another vCPU.
  */
-static void native_wait_exiting_siblings(struct native_task *n)
+static bool native_cross_exec_ready(struct native_task *n)
 {
-	unsigned long deadline = jiffies + msecs_to_jiffies(200);
+	struct ukn_request *req = n->exec->request;
+	unsigned long deadline;
 
 	if (!thread_group_leader(current))
-		return;
-	for (;;) {
-		struct task_struct *t;
-		bool all_exiting = true;
-
-		if (thread_group_empty(current) &&
-		    refcount_read(&n->runtime->refs) == 1 &&
-		    atomic_read(&current->files->count) == 1)
-			return;
-		rcu_read_lock();
-		scoped_guard(spinlock_irqsave, &native_lock) {
-			for_each_thread(current, t) {
-				struct native_task *peer;
-
-				if (t == current)
-					continue;
-				if (READ_ONCE(t->flags) & PF_EXITING)
-					continue;
-				peer = t->thread.native;
-				if (!peer || peer->exit_status < 0) {
-					all_exiting = false;
-					break;
-				}
-			}
-		}
-		rcu_read_unlock();
-		if (!all_exiting || time_after(jiffies, deadline) ||
-		    READ_ONCE(n->exit_status) >= 0)
-			return;
+		return false;
+	if (!n->exec->checked_emu) {
+		if (native_continue(n, req, UKN_CHECK_EMU, 0) || req->result)
+			return false;
+		n->exec->checked_emu = true;
+	}
+	deadline = jiffies + msecs_to_jiffies(200);
+	while (!thread_group_empty(current) ||
+	       refcount_read(&n->runtime->refs) != 1 ||
+	       atomic_read(&current->files->count) != 1) {
+		if (time_after(jiffies, deadline) || READ_ONCE(n->exit_status) >= 0)
+			return false;
 		usleep_range(50, 200);
 	}
+	return true;
+}
+
+/* Reject Native -> EMU transitions that would kill siblings in de_thread()
+ * or unshare a shared FD table before uk_native_prepare_emulation() runs.
+ */
+bool uk_native_exec_blocked(const struct linux_binprm *bprm)
+{
+	struct native_task *n;
+
+	if (!test_thread_flag(TIF_KW_NATIVE))
+		return false;
+	n = native_current();
+	if (!n || !n->exec)
+		return true;
+	if (n->exec->committed)
+		return false;
+	if (memcmp(bprm->buf, ELFMAG, SELFMAG))
+		return true;
+	return !native_cross_exec_ready(n);
+}
+
+/* Host de_thread() completes before HOST_RESULT. Drain the corresponding
+ * EXIT events before Guest de_thread() can detach a sibling and request a
+ * forced kill of the surviving Host process. No FD mutex while draining.
+ */
+static bool native_exec_drained(struct native_task *n)
+{
+	struct native_task *peer;
+	unsigned long index;
+
+	guard(spinlock_irqsave)(&native_lock);
+	if (n->exit_status >= 0)
+		return true;
+	xa_for_each(&native_tasks, index, peer)
+		if (peer != n && peer->runtime == n->runtime && peer->task)
+			return false;
+	return true;
+}
+
+static int native_begin_reexec(struct native_task *n)
+{
+	struct native_task *peer;
+	unsigned long index;
+
+	/* Pair with native_claim(): no fork or thread may straddle exec. */
+	guard(spinlock_irqsave)(&native_lock);
+	if (n->runtime->exec_owner || n->exit_status >= 0)
+		return -EAGAIN;
+	if (!thread_group_empty(current))
+		xa_for_each(&native_tasks, index, peer)
+			if (peer->creator && peer->creator->runtime == n->runtime)
+				return -EAGAIN;
+	n->runtime->exec_owner = n;
+	return 0;
 }
 
 /* The host still owns the old image while its launcher stages a pinned
@@ -82,16 +120,22 @@ static long native_stage_exec(struct native_task *n, struct ukn_exec *exec, size
 	if (event.result)
 		return event.result;
 
-	/* Hold the FD mutex while Host replaces image and closes CLOEXEC FDs. */
-	guard(mutex)(&n->runtime->lock);
-	if (!thread_group_leader(current) || !thread_group_empty(current) ||
-	    refcount_read(&n->runtime->refs) != 1 || atomic_read(&current->files->count) != 1)
-		return -EOPNOTSUPP;
-	ret = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
-	if (!ret)
-		ret = req->result > 0 ? -EPROTO : req->result;
-	if (!ret)
+	ret = native_begin_reexec(n);
+	if (ret)
+		return ret;
+	/* Serialize Host CLOEXEC with descriptor publication and replacement. */
+	scoped_guard(mutex, &n->runtime->lock) {
+		ret = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
+		if (!ret)
+			ret = req->result > 0 ? -EPROTO : req->result;
+	}
+	if (!ret) {
 		n->exec->committed = true;
+		if (!thread_group_empty(current))
+			wait_event(n->wait, native_exec_drained(n));
+	}
+	scoped_guard(spinlock_irqsave, &native_lock)
+		n->runtime->exec_owner = NULL;
 	return ret;
 }
 
@@ -429,7 +473,6 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
 	ctx.blocked = input->blocked;
 	ctx.ignored = input->ignored;
 	kvfree(no_free_ptr(input));
-	native_wait_exiting_siblings(n);
 	n->exec = &ctx;
 	ret = uk_native_execveat(dirfd, (const char *)ctx.map,
 				 (const char *const *)argv,
