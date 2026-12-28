@@ -257,8 +257,8 @@ static bool native_socket_option_allowed(struct socket *sock, int level, int nam
 	switch (level) {
 	case SOL_SOCKET:
 		return name <= SO_RCVMARK && name != SO_ATTACH_FILTER &&
-		       name != SO_ATTACH_BPF && name != SO_ATTACH_REUSEPORT_CBPF &&
-		       name != SO_ATTACH_REUSEPORT_EBPF && name != SO_ZEROCOPY;
+		       name != SO_ATTACH_REUSEPORT_CBPF &&
+		       name != SO_ZEROCOPY;
 	case SOL_TCP:
 		return name <= TCP_TX_DELAY && name != TCP_ZEROCOPY_RECEIVE && name != TCP_ULP;
 	case SOL_UDP:

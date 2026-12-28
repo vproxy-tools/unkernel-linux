@@ -3,6 +3,9 @@
  */
 #include <crypto/sha2.h>
 #include <linux/bpf.h>
+#ifdef CONFIG_KW_NATIVE
+#include <asm/native_bpf.h>
+#endif
 #include <linux/bpf-cgroup.h>
 #include <linux/bpf_trace.h>
 #include <linux/bpf_lirc.h>
@@ -1188,7 +1191,7 @@ const struct file_operations bpf_map_fops = {
 	.get_unmapped_area = bpf_get_unmapped_area,
 };
 
-int bpf_map_new_fd(struct bpf_map *map, int flags)
+static int __bpf_map_new_fd(struct bpf_map *map, int flags, struct file **out)
 {
 	int ret;
 
@@ -1196,8 +1199,21 @@ int bpf_map_new_fd(struct bpf_map *map, int flags)
 	if (ret < 0)
 		return ret;
 
+	if (out) {
+		struct file *file = anon_inode_getfile("bpf-map", &bpf_map_fops, map, flags);
+
+		if (IS_ERR(file))
+			return PTR_ERR(file);
+		*out = file;
+		return 0;
+	}
 	return anon_inode_getfd("bpf-map", &bpf_map_fops, map,
 				flags | O_CLOEXEC);
+}
+
+int bpf_map_new_fd(struct bpf_map *map, int flags)
+{
+	return __bpf_map_new_fd(map, flags, NULL);
 }
 
 int bpf_get_file_flag(int flags)
@@ -1628,7 +1644,7 @@ put_token:
 }
 
 static int map_create(union bpf_attr *attr, bpfptr_t uattr, struct bpf_common_attr *attr_common,
-		      bpfptr_t uattr_common, u32 size_common)
+		      bpfptr_t uattr_common, u32 size_common, struct file **out)
 {
 	struct bpf_token *token = NULL;
 	struct bpf_verifier_log *log;
@@ -1670,7 +1686,7 @@ static int map_create(union bpf_attr *attr, bpfptr_t uattr, struct bpf_common_at
 	bpf_map_save_memcg(map);
 	bpf_token_put(token);
 
-	err = bpf_map_new_fd(map, f_flags);
+	err = __bpf_map_new_fd(map, f_flags, out);
 	if (err < 0) {
 		/* failed to allocate fd.
 		 * bpf_map_put_with_uref() is needed because the above
@@ -2615,7 +2631,7 @@ const struct file_operations bpf_prog_fops = {
 	.write		= bpf_dummy_write,
 };
 
-int bpf_prog_new_fd(struct bpf_prog *prog)
+static int __bpf_prog_new_fd(struct bpf_prog *prog, struct file **out)
 {
 	int ret;
 
@@ -2623,8 +2639,21 @@ int bpf_prog_new_fd(struct bpf_prog *prog)
 	if (ret < 0)
 		return ret;
 
+	if (out) {
+		struct file *file = anon_inode_getfile("bpf-prog", &bpf_prog_fops, prog, O_RDWR);
+
+		if (IS_ERR(file))
+			return PTR_ERR(file);
+		*out = file;
+		return 0;
+	}
 	return anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog,
 				O_RDWR | O_CLOEXEC);
+}
+
+int bpf_prog_new_fd(struct bpf_prog *prog)
+{
+	return __bpf_prog_new_fd(prog, NULL);
 }
 
 void bpf_prog_add(struct bpf_prog *prog, int i)
@@ -2931,7 +2960,8 @@ BTF_ID_LIST_GLOBAL_SINGLE(bpf_multi_func_btf_id, func, bpf_multi_func)
 /* last field in 'union bpf_attr' used by this command */
 #define BPF_PROG_LOAD_LAST_FIELD keyring_id
 
-static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_attr *attr_log)
+static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr,
+			 struct bpf_log_attr *attr_log, struct file **out)
 {
 	enum bpf_prog_type type = attr->prog_type;
 	struct bpf_prog *prog, *dst_prog = NULL;
@@ -3177,7 +3207,7 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_at
 	perf_event_bpf_event(prog, PERF_BPF_EVENT_PROG_LOAD, 0);
 	bpf_audit_prog(prog, BPF_AUDIT_LOAD);
 
-	err = bpf_prog_new_fd(prog);
+	err = __bpf_prog_new_fd(prog, out);
 	if (err < 0)
 		bpf_prog_put(prog);
 	return err;
@@ -6321,7 +6351,7 @@ put_prog:
 }
 
 static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size,
-		     bpfptr_t uattr_common, unsigned int size_common)
+		     bpfptr_t uattr_common, unsigned int size_common, struct file **out)
 {
 	struct bpf_common_attr attr_common;
 	u32 offsetof_log_true_size = 0;
@@ -6361,7 +6391,7 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size,
 
 	switch (cmd) {
 	case BPF_MAP_CREATE:
-		err = map_create(&attr, uattr, &attr_common, uattr_common, size_common);
+		err = map_create(&attr, uattr, &attr_common, uattr_common, size_common, out);
 		break;
 	case BPF_MAP_LOOKUP_ELEM:
 		err = map_lookup_elem(&attr);
@@ -6384,7 +6414,7 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size,
 		err = bpf_log_attr_init(&attr_log, attr.log_buf, attr.log_size, attr.log_level,
 					offsetof_log_true_size, uattr, &attr_common, uattr_common,
 					size_common);
-		err = err ?: bpf_prog_load(&attr, uattr, &attr_log);
+		err = err ?: bpf_prog_load(&attr, uattr, &attr_log, out);
 		break;
 	case BPF_OBJ_PIN:
 		err = bpf_obj_pin(&attr);
@@ -6500,10 +6530,27 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size,
 	return err;
 }
 
+#ifdef CONFIG_KW_NATIVE
+/* Keep the file private until the proxy has reserved the same number
+ * in both tables and copied any verifier output back to the caller.
+ */
+int uk_native_bpf(int cmd, union bpf_attr __user *attr, unsigned int size,
+		  struct file **file)
+{
+	return __sys_bpf(cmd, USER_BPFPTR(attr), size, USER_BPFPTR(NULL), 0, file);
+}
+
+u32 uk_native_bpf_value_size(struct bpf_map *map, u64 flags)
+{
+	return bpf_map_value_size(map, flags);
+}
+#endif
+
 SYSCALL_DEFINE5(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size,
 		struct bpf_common_attr __user *, uattr_common, unsigned int, size_common)
 {
-	return __sys_bpf(cmd, USER_BPFPTR(uattr), size, USER_BPFPTR(uattr_common), size_common);
+	return __sys_bpf(cmd, USER_BPFPTR(uattr), size, USER_BPFPTR(uattr_common),
+			 size_common, NULL);
 }
 
 static bool syscall_prog_is_valid_access(int off, int size,
@@ -6533,7 +6580,7 @@ BPF_CALL_3(bpf_sys_bpf, int, cmd, union bpf_attr *, attr, u32, attr_size)
 	default:
 		return -EINVAL;
 	}
-	return __sys_bpf(cmd, KERNEL_BPFPTR(attr), attr_size, KERNEL_BPFPTR(NULL), 0);
+	return __sys_bpf(cmd, KERNEL_BPFPTR(attr), attr_size, KERNEL_BPFPTR(NULL), 0, NULL);
 }
 
 /* To shut up -Wmissing-prototypes.

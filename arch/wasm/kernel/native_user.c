@@ -865,6 +865,7 @@ static const u8 native_class[NATIVE_NR(syscalls)] = {
 	[NATIVE_NR(preadv)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(pwritev)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(memfd_create)] = NATIVE_CAT_CORE,
+	[NATIVE_NR(bpf)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(execveat)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(copy_file_range)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(preadv2)] = NATIVE_CAT_CORE,
@@ -2245,6 +2246,10 @@ static long native_continue_gen_res(struct native_task *n, struct ukn_request *r
 	u32 nr = req->nr;
 	long ret;
 
+	if (action == UKN_INSTALL_FD && nr == NATIVE_NR(bpf)) {
+		resp.len = arg;
+		resp.arg = 0;
+	}
 	if (action == UKN_EXEC_MORE) {
 		resp.result = arg;
 		resp.arg = 0;
@@ -3489,6 +3494,9 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 #endif
 
 #include "native_relay.h"
+#ifdef CONFIG_BPF_SYSCALL
+#include "native_bpf.h"
+#endif
 
 static long native_call(struct native_task *n, struct ukn_request *req,
 			struct ukn_response *resp, bool *push_meta)
@@ -3661,6 +3669,10 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		fd_install(pfd, file);
 		return pfd;
 	}
+#ifdef CONFIG_BPF_SYSCALL
+	if (nr == NATIVE_NR(bpf))
+		return native_bpf_call(n, req, resp, slot);
+#endif
 	if (nr == NATIVE_NR(memfd_create)) {
 		unsigned int flags = (unsigned int)READ_ONCE(slot->args[1]);
 		struct file *file;
