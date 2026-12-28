@@ -66,6 +66,17 @@ static bool selem_linked_to_map(const struct bpf_local_storage_elem *selem)
 	return !hlist_unhashed(&selem->map_node);
 }
 
+static void *local_storage_zalloc(struct bpf_map *map, size_t size)
+{
+	/* Native guests have no NMI BPF hooks and no double-word slab
+	 * cmpxchg. kmalloc_nolock() always fails on their normal caches.
+	 * Keep the allocation non-sleeping and charged to the map.
+	 */
+	if (IS_ENABLED(CONFIG_KW_NATIVE) && !in_nmi())
+		return bpf_map_kzalloc(map, size, GFP_NOWAIT | __GFP_NOWARN);
+	return bpf_map_kmalloc_nolock(map, size, __GFP_ZERO, NUMA_NO_NODE);
+}
+
 struct bpf_local_storage_elem *
 bpf_selem_alloc(struct bpf_local_storage_map *smap, void *owner,
 		void *value, bool swap_uptrs)
@@ -75,8 +86,7 @@ bpf_selem_alloc(struct bpf_local_storage_map *smap, void *owner,
 	if (mem_charge(smap, owner, smap->elem_size))
 		return NULL;
 
-	selem = bpf_map_kmalloc_nolock(&smap->map, smap->elem_size,
-				       __GFP_ZERO, NUMA_NO_NODE);
+	selem = local_storage_zalloc(&smap->map, smap->elem_size);
 
 	if (selem) {
 		RCU_INIT_POINTER(SDATA(selem)->smap, smap);
@@ -487,8 +497,7 @@ int bpf_local_storage_alloc(void *owner,
 	if (err)
 		return err;
 
-	storage = bpf_map_kmalloc_nolock(&smap->map, sizeof(*storage),
-					 __GFP_ZERO, NUMA_NO_NODE);
+	storage = local_storage_zalloc(&smap->map, sizeof(*storage));
 	if (!storage) {
 		err = -ENOMEM;
 		goto uncharge;

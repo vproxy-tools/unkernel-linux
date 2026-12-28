@@ -1194,7 +1194,7 @@ const struct file_operations bpf_map_fops = {
 /* Native callers defer publication until both kernels reserve the
  * same descriptor. Ordinary callers still use anon_inode_getfd().
  */
-static int bpf_anon_fd(const char *name, const struct file_operations *ops,
+int bpf_anon_fd(const char *name, const struct file_operations *ops,
 		       void *priv, int flags)
 {
 #ifdef CONFIG_KW_NATIVE

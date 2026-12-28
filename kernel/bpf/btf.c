@@ -8403,7 +8403,7 @@ const struct file_operations btf_fops = {
 
 static int __btf_new_fd(struct btf *btf)
 {
-	return anon_inode_getfd("btf", &btf_fops, btf, O_RDONLY | O_CLOEXEC);
+	return bpf_anon_fd("btf", &btf_fops, btf, O_RDONLY | O_CLOEXEC);
 }
 
 int btf_new_fd(const union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_attr *attr_log)
