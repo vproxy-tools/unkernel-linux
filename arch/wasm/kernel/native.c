@@ -14,6 +14,7 @@
 #if defined(CONFIG_KWVSOCK) && defined(CONFIG_SMP)
 #include <linux/virtio_vsock.h>
 #endif
+#include <asm/bpf_code.h>
 #include <asm/irq.h>
 #include <asm/irqflags.h>
 #include <asm/kwprof.h>
@@ -127,6 +128,35 @@ static s64 host3(u32 kind, u64 a0, u64 a1, u64 a2)
 s64 uk_native_host(u32 kind, u64 gpa, u64 len, u32 policy)
 {
 	return host3(kind, gpa, len, policy);
+}
+
+bool uk_bpf_code_enabled(void)
+{
+	return boot.flags & UK_BOOT_FLAG_BPF_JIT;
+}
+
+void *uk_bpf_code_alloc(size_t size)
+{
+	s64 va;
+
+	if (!uk_bpf_code_enabled())
+		return NULL;
+	va = host3(UK_YIELD_BPF_CODE, UK_BPF_CODE_ALLOC, 0, size);
+	return va > 0 ? (void *)(unsigned long)va : NULL;
+}
+
+int uk_bpf_code_publish(void *addr, size_t size)
+{
+	if (!uk_bpf_code_enabled())
+		return -EPERM;
+	return host3(UK_YIELD_BPF_CODE, UK_BPF_CODE_PUBLISH, (unsigned long)addr, size);
+}
+
+int uk_bpf_code_free(void *addr, size_t size)
+{
+	if (!uk_bpf_code_enabled())
+		return -EPERM;
+	return host3(UK_YIELD_BPF_CODE, UK_BPF_CODE_FREE, (unsigned long)addr, size);
 }
 
 bool uk_host_file_enabled(void)
