@@ -25,6 +25,16 @@ static size_t xskq_get_ring_size(struct xsk_queue *q, bool umem_queue)
 
 static void *xskq_vmalloc_user(unsigned long size)
 {
+	/* Flat vmalloc can return slab objects. Give vm_insert_page()
+	 * individual pages owned exclusively by this ring.
+	 */
+	if (IS_ENABLED(CONFIG_VMALLOC_FLAT)) {
+		if (!size || get_order(size) > MAX_PAGE_ORDER)
+			return NULL;
+		return alloc_pages_exact(size, GFP_KERNEL_ACCOUNT | __GFP_ZERO |
+					 __GFP_NOWARN);
+	}
+
 	return __vmalloc_node_range(size, SHMLBA, VMALLOC_START, VMALLOC_END,
 				     GFP_KERNEL_ACCOUNT | __GFP_ZERO, PAGE_KERNEL,
 				     VM_USERMAP, NUMA_NO_NODE,
@@ -71,6 +81,9 @@ void xskq_destroy(struct xsk_queue *q)
 	if (!q)
 		return;
 
-	vfree(q->ring);
+	if (IS_ENABLED(CONFIG_VMALLOC_FLAT))
+		free_pages_exact(q->ring, q->ring_vmalloc_size);
+	else
+		vfree(q->ring);
 	kfree(q);
 }
