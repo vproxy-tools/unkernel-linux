@@ -21,7 +21,7 @@ struct native_mapping {
 	struct file *file;
 	unsigned long token;
 	loff_t start;
-	bool ring_writer;
+	bool bpf_writer;
 	struct page **pages;
 	unsigned long nr_pages;
 };
@@ -44,7 +44,7 @@ static int native_maps_show(struct seq_file *seq, void *unused)
 static void native_map_put_file(struct native_mapping *map)
 {
 #ifdef CONFIG_BPF_SYSCALL
-	if (map->ring_writer) {
+	if (map->bpf_writer) {
 		struct bpf_map *bpf = map->file->private_data;
 
 		atomic64_dec(&bpf->writecnt);
@@ -94,7 +94,7 @@ static void native_maps_exit(struct native_family *family)
 }
 
 static long native_register_map(struct native_family *family, struct file *file,
-				loff_t start, bool ring_writer,
+				loff_t start, bool bpf_writer,
 				struct page **pages, unsigned long nr_pages)
 {
 	struct native_mapping *map;
@@ -116,7 +116,7 @@ static long native_register_map(struct native_family *family, struct file *file,
 	map->owner = family;
 	map->file = get_file(file);
 	map->start = start;
-	map->ring_writer = ring_writer;
+	map->bpf_writer = bpf_writer;
 	map->pages = pages;
 	map->nr_pages = nr_pages;
 	list_add(&map->link, &family->maps);
@@ -125,11 +125,12 @@ static long native_register_map(struct native_family *family, struct file *file,
 }
 
 #ifdef CONFIG_BPF_SYSCALL
-static long native_mmap_ring(struct native_task *n, struct ukn_request *req,
+static long native_mmap_bpf(struct native_task *n, struct ukn_request *req,
 			     struct ukn_response *resp, struct file *file,
 			     unsigned long len, unsigned long prot, u64 offset)
 {
 	struct bpf_map *map = file->private_data;
+	bool array = map->map_type == BPF_MAP_TYPE_ARRAY && (map->map_flags & BPF_F_MMAPABLE);
 	void *base = uk_native_ring_base(map);
 	bool writer = prot & PROT_WRITE;
 	struct uk_native_mmap_arg arg = {
@@ -141,7 +142,7 @@ static long native_mmap_ring(struct native_task *n, struct ukn_request *req,
 	unsigned long area;
 	long token, err;
 
-	if (!base)
+	if (!base && !array)
 		return -ENODEV;
 	/* Apply the same mmap permissions, freeze and offset checks as
 	 * emulated tasks. Transfer the writer reference before unmapping.
@@ -155,7 +156,16 @@ static long native_mmap_ring(struct native_task *n, struct ukn_request *req,
 	vm_munmap(area, len);
 	if (token < 0)
 		return token;
-	arg.token = uk_ptr_to_gpa(base, 2 * PAGE_SIZE + map->max_entries);
+	if (array) {
+		struct bpf_array *arr = container_of(map, struct bpf_array, map);
+
+		arg.flags &= ~UKN_MMAP_F_RING;
+		arg.flags |= UKN_MMAP_F_PAGES;
+		arg.ring_size = len;
+		arg.token = uk_ptr_to_gpa(arr->value + offset, len);
+	} else {
+		arg.token = uk_ptr_to_gpa(base, 2 * PAGE_SIZE + map->max_entries);
+	}
 	err = uk_native_stage_mmap(&arg);
 	if (err) {
 		native_drop_map(token);
@@ -178,7 +188,7 @@ static long native_mmap_linear(struct native_task *n, struct ukn_request *req,
 	struct uk_native_mmap_arg arg = {
 		.task = n->task, .id = req->id, .slot = n->slot, .generation = n->generation,
 		.flags = UKN_MMAP_F_NOEXEC |
-			 (file->f_op == &kwumem_fops ? UKN_MMAP_F_UMEM : UKN_MMAP_F_XSK) |
+			 (file->f_op == &kwumem_fops ? UKN_MMAP_F_UMEM : UKN_MMAP_F_PAGES) |
 			 (prot & PROT_WRITE ? UKN_MMAP_F_SHARED_WRITE : 0),
 		.ring_size = len,
 	};
@@ -323,7 +333,7 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	if (file->f_op == &bpf_map_fops) {
 		if ((flags & MAP_TYPE) != MAP_SHARED)
 			return -EINVAL;
-		return native_mmap_ring(n, req, resp, file, len, prot, offset);
+		return native_mmap_bpf(n, req, resp, file, len, prot, offset);
 	}
 #endif
 	if (!S_ISREG(file_inode(file)->i_mode) || !can_mmap_file(file) ||

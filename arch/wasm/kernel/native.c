@@ -23,6 +23,7 @@
 #include <asm/wasm.h>
 #include <uk_runtime_abi.h>
 #include "native_user.h"
+#include "kwumem.h"
 
 #ifdef __aarch64__
 #define UK_BASE_ALIGN SZ_16K
@@ -481,6 +482,8 @@ void __init uk_native_reserve(void)
 	}
 	if (boot.flags & UK_BOOT_FLAG_NATIVE)
 		uk_native_reserve_pool(boot.nr_cpus);
+	if (IS_ENABLED(CONFIG_XDP_SOCKETS))
+		kwumem_reserve();
 }
 
 void __init setup_boot_rng(void)

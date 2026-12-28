@@ -133,7 +133,17 @@ static struct bpf_map *array_map_alloc(union bpf_attr *attr)
 		void *data;
 
 		/* kmalloc'ed memory can't be mmap'ed, use explicit vmalloc */
-		data = bpf_map_area_mmapable_alloc(array_size, numa_node);
+		if (IS_ENABLED(CONFIG_VMALLOC_FLAT)) {
+			/* The data pages must not share a slab with the map
+			 * header or any other allocation.
+			 */
+			if (array_size > (PAGE_SIZE << MAX_PAGE_ORDER))
+				return ERR_PTR(-ENOMEM);
+			data = alloc_pages_exact(array_size, GFP_KERNEL |
+						 bpf_memcg_flags(__GFP_ZERO | __GFP_NOWARN));
+		} else {
+			data = bpf_map_area_mmapable_alloc(array_size, numa_node);
+		}
 		if (!data)
 			return ERR_PTR(-ENOMEM);
 		array = data + PAGE_ALIGN(sizeof(struct bpf_array))
@@ -528,10 +538,16 @@ static void array_map_free(struct bpf_map *map)
 	if (array->map.map_type == BPF_MAP_TYPE_PERCPU_ARRAY)
 		bpf_array_free_percpu(array);
 
-	if (array->map.map_flags & BPF_F_MMAPABLE)
+	if (IS_ENABLED(CONFIG_VMALLOC_FLAT) && (map->map_flags & BPF_F_MMAPABLE)) {
+		u64 entries = map->bypass_spec_v1 ? map->max_entries : array->index_mask + 1;
+		size_t size = PAGE_ALIGN(sizeof(*array)) + PAGE_ALIGN(entries * array->elem_size);
+
+		free_pages_exact(array_map_vmalloc_addr(array), size);
+	} else if (map->map_flags & BPF_F_MMAPABLE) {
 		bpf_map_area_free(array_map_vmalloc_addr(array));
-	else
+	} else {
 		bpf_map_area_free(array);
+	}
 }
 
 static void array_map_seq_show_elem(struct bpf_map *map, void *key,

@@ -173,8 +173,19 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 			return -EINVAL;
 		break;
 	case BPF_OBJ_GET_INFO_BY_FD:
-		if (first || second || output != attr.info.info_len || w->layout)
+		if (first || second || attr.info.info_len > output ||
+		    w->layout > UKN_BPF_BYTES / sizeof(u32) ||
+		    output - attr.info.info_len != w->layout * sizeof(u32))
 			return -EINVAL;
+		if (w->layout) {
+			CLASS(fd, ref)(attr.info.bpf_fd);
+
+			if (fd_empty(ref))
+				return -EBADF;
+			if (fd_file(ref)->f_op != &bpf_prog_fops ||
+			    attr.info.info_len < offsetofend(struct bpf_prog_info, map_ids))
+				return -EOPNOTSUPP;
+		}
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -218,6 +229,14 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 		attr.log_buf = output ? out : 0;
 		break;
 	case BPF_OBJ_GET_INFO_BY_FD:
+		if (w->layout) {
+			struct bpf_prog_info __user *info = (void __user *)out;
+
+			ret = -EFAULT;
+			if (put_user(w->layout, &info->nr_map_ids) ||
+			    put_user(out + attr.info.info_len, &info->map_ids))
+				goto done;
+		}
 		attr.info.info = output ? out : 0;
 		break;
 	}
@@ -247,8 +266,24 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 	} else if (cmd == BPF_OBJ_GET_INFO_BY_FD) {
 		u32 actual;
 
-		if (get_user(actual, &user->info.info_len) || actual > output) {
+		if (get_user(actual, &user->info.info_len) || actual > attr.info.info_len) {
 			ret = -EFAULT;
+			goto done;
+		}
+		if (w->layout) {
+			struct bpf_prog_info *info = (void *)w->bytes;
+			u32 bytes = w->layout * sizeof(u32);
+
+			ret = -EFAULT;
+			if (actual < offsetofend(struct bpf_prog_info, map_ids) ||
+			    copy_from_user(info, (void __user *)out, actual) ||
+			    copy_from_user(w->bytes + actual,
+					   (void __user *)(out + attr.info.info_len), bytes))
+				goto done;
+			info->map_ids = 0;
+			w->output = actual + bytes;
+			resp->len = sizeof(*w) + w->output;
+			ret = 0;
 			goto done;
 		}
 		w->output = output = actual;
@@ -286,7 +321,8 @@ static long native_bpf_call(struct native_task *n, struct ukn_request *req,
 	case BPF_MAP_LOOKUP_ELEM:
 	case BPF_MAP_UPDATE_ELEM:
 	case BPF_MAP_DELETE_ELEM:
-	case BPF_MAP_GET_NEXT_KEY: {
+	case BPF_MAP_GET_NEXT_KEY:
+	case BPF_OBJ_GET_INFO_BY_FD: {
 		/* Keep the FD stable from the final length check through
 		 * the actual map operation. Never wait for host input here.
 		 */

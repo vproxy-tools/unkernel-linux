@@ -3,4 +3,5 @@
 #ifndef WASM_KWUMEM_H
 #define WASM_KWUMEM_H
 extern const struct file_operations kwumem_fops;
+void __init kwumem_reserve(void);
 #endif
