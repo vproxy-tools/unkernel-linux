@@ -168,10 +168,10 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 		if (first == AF_UNIX) {
 			if (kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET)
 				return -ESOCKTNOSUPPORT;
-		} else if (first == AF_NETLINK) {
+		} else if (first == AF_NETLINK || first == AF_PACKET) {
 			if (kind != SOCK_RAW && kind != SOCK_DGRAM)
 				return -ESOCKTNOSUPPORT;
-			if (protocol != NETLINK_ROUTE)
+			if (first == AF_NETLINK && protocol != NETLINK_ROUTE)
 				return -EPROTONOSUPPORT;
 		} else if (first == AF_VSOCK) {
 			if (kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET)
@@ -294,6 +294,36 @@ static long native_socket_option(struct native_task *n, const struct ukn_request
 	sock = sock_from_file(fd_file(ref));
 	if (!sock)
 		return -ENOTSOCK;
+	if (nr == NATIVE_NR(setsockopt) && level == SOL_SOCKET &&
+	    (name == SO_ATTACH_FILTER || name == SO_ATTACH_REUSEPORT_CBPF)) {
+		struct sock_fprog prog;
+		unsigned long area;
+		size_t bytes;
+
+#ifdef CONFIG_INET
+		if (kwsock_is_host(READ_ONCE(sock->ops)))
+			return -ENOPROTOOPT;
+#endif
+		if (cap != sizeof(prog) || (int)READ_ONCE(slot->args[4]) != cap ||
+		    req->input_len < cap)
+			return -EINVAL;
+		memcpy(&prog, slot->data, cap);
+		bytes = prog.len * sizeof(struct sock_filter);
+		if (!prog.len || prog.len > BPF_MAXINSNS || req->input_len != cap + bytes)
+			return -EINVAL;
+		area = vm_mmap(NULL, 0, cap + bytes, PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+		if (IS_ERR_VALUE(area))
+			return area;
+		prog.filter = (void __user *)(area + cap);
+		ret = -EFAULT;
+		if (!copy_to_user((void __user *)area, &prog, cap) &&
+		    !copy_to_user(prog.filter, slot->data + cap, bytes))
+			ret = do_sock_setsockopt(sock, false, level, name,
+						 USER_SOCKPTR((void __user *)area), cap);
+		vm_munmap(area, cap + bytes);
+		return ret;
+	}
 	if (!native_socket_option_allowed(sock, level, name))
 		return -ENOPROTOOPT;
 	if (nr == NATIVE_NR(setsockopt)) {

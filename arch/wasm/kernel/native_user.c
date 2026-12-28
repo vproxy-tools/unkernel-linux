@@ -15,6 +15,8 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/if.h>
+#include <linux/ethtool.h>
+#include <linux/filter.h>
 #include <linux/blkdev.h>
 #include <linux/inetdevice.h>
 #include <linux/route.h>
@@ -180,6 +182,7 @@ struct native_reexec {
 static int __init native_relay_init(void);
 
 struct native_task {
+	struct file **bpf_output;
 	u32 slot, generation;
 	struct ukn_slot *frame;
 	struct task_struct *owner;
@@ -3016,6 +3019,43 @@ static long native_ioctl(struct native_task *n, struct ukn_request *req,
 		len = sizeof(int);
 		break;
 #ifdef CONFIG_NET
+	case SIOCETHTOOL: {
+		struct ifreq *ifr = (void *)slot->data;
+		struct ethtool_stats stats;
+		struct socket *sock;
+		unsigned long area;
+		CLASS(fd, ref)(fd);
+
+		if (fd_empty(ref))
+			return -EBADF;
+		sock = sock_from_file(fd_file(ref));
+		if (!sock)
+			return -ENOTTY;
+		if (req->input_len != sizeof(*ifr) + sizeof(stats))
+			return -EPROTO;
+		memcpy(&stats, ifr + 1, sizeof(stats));
+		if (stats.cmd != ETHTOOL_GSTATS || !stats.n_stats ||
+		    stats.n_stats > (UKN_DATA_SIZE - sizeof(stats)) / sizeof(u64))
+			return -EINVAL;
+		len = sizeof(stats) + stats.n_stats * sizeof(u64);
+		area = vm_mmap(NULL, 0, len, PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+		if (IS_ERR_VALUE(area))
+			return area;
+		ifr->ifr_data = (void __user *)area;
+		ret = -EFAULT;
+		if (!copy_to_user(ifr->ifr_data, &stats, sizeof(stats)))
+			ret = dev_ioctl(sock_net(sock->sk), cmd, ifr, ifr->ifr_data, NULL);
+		if (!ret && copy_from_user(slot->data, (void __user *)area, len))
+			ret = -EFAULT;
+		vm_munmap(area, len);
+		if (!ret) {
+			resp->arg = 2;
+			resp->len = ((struct ethtool_stats *)slot->data)->n_stats ?
+				    len : sizeof(stats);
+		}
+		return ret;
+	}
 	case SIOCGIFINDEX:
 	case SIOCGIFNAME:
 	case SIOCGIFFLAGS:

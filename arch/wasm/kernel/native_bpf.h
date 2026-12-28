@@ -5,6 +5,13 @@
 #include <asm/native_bpf.h>
 #include <uk_native_bpf.h>
 
+struct file **uk_native_bpf_output(void)
+{
+	struct native_task *n = native_current();
+
+	return n ? n->bpf_output : NULL;
+}
+
 /* The host needs the exact copy lengths before accessing user memory.
  * Recheck them after the copy in case another thread replaced the FD.
  */
@@ -76,10 +83,64 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 		return -E2BIG;
 	memcpy(&attr, w->attr, min_t(u32, size, sizeof(attr)));
 	switch (cmd) {
+	case BPF_OBJ_PIN:
+	case BPF_OBJ_GET:
+		if (!first || first > PATH_MAX || w->bytes[first - 1] ||
+		    second || output || w->layout)
+			return -EINVAL;
+		break;
+	case BPF_PROG_QUERY:
+		if (first || second || w->layout ||
+		    output != (u64)attr.query.count * 4 * sizeof(u32))
+			return -EINVAL;
+		break;
+	case BPF_LINK_CREATE:
+		/* Only link types with inline arguments are supported. */
+		switch (attr.link_create.attach_type) {
+		case BPF_XDP:
+		case BPF_TCX_INGRESS:
+		case BPF_TCX_EGRESS:
+		case BPF_SK_LOOKUP:
+		case BPF_NETFILTER:
+		case BPF_FLOW_DISSECTOR:
+		case BPF_CGROUP_INET_INGRESS:
+		case BPF_CGROUP_INET_EGRESS:
+		case BPF_CGROUP_DEVICE:
+		case BPF_CGROUP_SOCK_OPS:
+		case BPF_CGROUP_INET4_BIND:
+		case BPF_CGROUP_INET6_BIND:
+		case BPF_CGROUP_INET4_POST_BIND:
+		case BPF_CGROUP_INET6_POST_BIND:
+		case BPF_CGROUP_INET4_CONNECT:
+		case BPF_CGROUP_INET6_CONNECT:
+		case BPF_CGROUP_INET4_GETPEERNAME:
+		case BPF_CGROUP_INET6_GETPEERNAME:
+		case BPF_CGROUP_INET4_GETSOCKNAME:
+		case BPF_CGROUP_INET6_GETSOCKNAME:
+		case BPF_CGROUP_UDP4_SENDMSG:
+		case BPF_CGROUP_UDP6_SENDMSG:
+		case BPF_CGROUP_UDP4_RECVMSG:
+		case BPF_CGROUP_UDP6_RECVMSG:
+		case BPF_CGROUP_INET_SOCK_CREATE:
+		case BPF_CGROUP_INET_SOCK_RELEASE:
+		case BPF_CGROUP_SYSCTL:
+		case BPF_CGROUP_SETSOCKOPT:
+		case BPF_CGROUP_GETSOCKOPT:
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+		if (first || second || output || w->layout)
+			return -EINVAL;
+		break;
 	case BPF_MAP_CREATE:
 		if (attr.excl_prog_hash || attr.excl_prog_hash_size)
 			return -EOPNOTSUPP;
 		fallthrough;
+	case BPF_LINK_UPDATE:
+	case BPF_LINK_DETACH:
+	case BPF_LINK_GET_FD_BY_ID:
+	case BPF_PROG_GET_FD_BY_ID:
 	case BPF_MAP_GET_FD_BY_ID:
 	case BPF_MAP_FREEZE:
 	case BPF_PROG_ATTACH:
@@ -130,6 +191,19 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 	data = area + sizeof(w->attr);
 	out = data + ALIGN(first + second, 8);
 	switch (cmd) {
+	case BPF_OBJ_PIN:
+	case BPF_OBJ_GET:
+		attr.pathname = data;
+		break;
+	case BPF_PROG_QUERY: {
+		u32 stride = output / 4;
+
+		attr.query.prog_ids = attr.query.prog_ids ? out : 0;
+		attr.query.prog_attach_flags = attr.query.prog_attach_flags ? out + stride : 0;
+		attr.query.link_ids = attr.query.link_ids ? out + 2 * stride : 0;
+		attr.query.link_attach_flags = attr.query.link_attach_flags ? out + 3 * stride : 0;
+		break;
+	}
 	case BPF_MAP_LOOKUP_ELEM:
 	case BPF_MAP_UPDATE_ELEM:
 	case BPF_MAP_DELETE_ELEM:
@@ -151,8 +225,19 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 	if (copy_to_user(user, &attr, sizeof(attr)) ||
 	    copy_to_user((void __user *)data, w->bytes, first + second))
 		goto done;
-	ret = uk_native_bpf(cmd, user, size, &file);
-	if (cmd == BPF_PROG_LOAD) {
+	n->bpf_output = &file;
+	ret = uk_native_bpf(cmd, user, size);
+	n->bpf_output = NULL;
+	if (cmd == BPF_PROG_QUERY && (!ret || ret == -ENOSPC)) {
+		union bpf_attr *reply = (void *)w->attr;
+
+		if (get_user(reply->query.count, &user->query.count) ||
+		    get_user(reply->query.attach_flags, &user->query.attach_flags) ||
+		    get_user(reply->query.revision, &user->query.revision)) {
+			ret = -EFAULT;
+			goto done;
+		}
+	} else if (cmd == BPF_PROG_LOAD) {
 		if (get_user(w->log_true_size, &user->log_true_size)) {
 			ret = -EFAULT;
 			goto done;
@@ -174,7 +259,7 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 	}
 	if (cmd == BPF_PROG_LOAD && output)
 		w->output = output = min_t(u32, output, strnlen(w->bytes, output) + 1);
-	if (output || cmd == BPF_OBJ_GET_INFO_BY_FD ||
+	if (output || cmd == BPF_OBJ_GET_INFO_BY_FD || cmd == BPF_PROG_QUERY ||
 	    (cmd == BPF_PROG_LOAD && w->log_true_size))
 		resp->len = sizeof(*w) + output;
 done:

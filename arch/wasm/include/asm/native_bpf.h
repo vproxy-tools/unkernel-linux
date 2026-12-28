@@ -5,8 +5,8 @@
 
 #include <linux/bpf.h>
 
-int uk_native_bpf(int cmd, union bpf_attr __user *attr, unsigned int size,
-		  struct file **file);
+int uk_native_bpf(int cmd, union bpf_attr __user *attr, unsigned int size);
+struct file **uk_native_bpf_output(void);
 u32 uk_native_bpf_value_size(struct bpf_map *map, u64 flags);
 
 void *uk_native_ring_base(struct bpf_map *map);
