@@ -1239,6 +1239,33 @@ static void bpf_wq_work(struct work_struct *work)
 	rcu_read_unlock_trace();
 }
 
+/* Native has no NMI BPF hooks or double-word SLUB cmpxchg. Its
+ * ordinary caches cannot satisfy kmalloc_nolock(). Keep allocations
+ * non-sleeping and account the persistent callback to its map.
+ */
+static void *bpf_async_alloc(struct bpf_map *map, size_t size)
+{
+	int node = map ? map->numa_node : NUMA_NO_NODE;
+
+	if (IS_ENABLED(CONFIG_KW_NATIVE)) {
+		gfp_t flags = GFP_NOWAIT | __GFP_NOWARN;
+
+		if (in_nmi())
+			return NULL;
+		return map ? bpf_map_kmalloc_node(map, size, flags, node) : kmalloc(size, flags);
+	}
+	return map ? bpf_map_kmalloc_nolock(map, size, 0, node) :
+		     kmalloc_nolock(size, 0, node);
+}
+
+static void bpf_async_free(void *ptr)
+{
+	if (IS_ENABLED(CONFIG_KW_NATIVE))
+		kfree(ptr);
+	else
+		kfree_nolock(ptr);
+}
+
 static void bpf_async_cb_rcu_free(struct rcu_head *rcu)
 {
 	struct bpf_async_cb *cb = container_of(rcu, struct bpf_async_cb, rcu);
@@ -1250,7 +1277,7 @@ static void bpf_async_cb_rcu_free(struct rcu_head *rcu)
 	if (cb->prog)
 		bpf_prog_put(cb->prog);
 
-	kfree_nolock(cb);
+	bpf_async_free(cb);
 }
 
 /* Callback from call_rcu_tasks_trace, chains to call_rcu for final free */
@@ -1338,7 +1365,7 @@ static int __bpf_async_init(struct bpf_async_kern *async, struct bpf_map *map, u
 	if (old_cb)
 		return -EBUSY;
 
-	cb = bpf_map_kmalloc_nolock(map, size, 0, map->numa_node);
+	cb = bpf_async_alloc(map, size);
 	if (!cb)
 		return -ENOMEM;
 
@@ -1370,7 +1397,7 @@ static int __bpf_async_init(struct bpf_async_kern *async, struct bpf_map *map, u
 	old_cb = cmpxchg(&async->cb, NULL, cb);
 	if (old_cb) {
 		/* Lost the race to initialize this bpf_async_kern, drop the allocated object */
-		kfree_nolock(cb);
+		bpf_async_free(cb);
 		return -EBUSY;
 	}
 	/* Guarantee the order between async->cb and map->usercnt. So
@@ -1471,7 +1498,7 @@ static int bpf_async_schedule_op(struct bpf_async_cb *cb, enum bpf_async_op op,
 		return -EDEADLK;
 	}
 
-	struct bpf_async_cmd *cmd = kmalloc_nolock(sizeof(*cmd), 0, NUMA_NO_NODE);
+	struct bpf_async_cmd *cmd = bpf_async_alloc(NULL, sizeof(*cmd));
 
 	if (!cmd) {
 		bpf_async_refcount_put(cb);
@@ -1675,7 +1702,7 @@ static void bpf_async_irq_worker(struct irq_work *work)
 
 		cmd = container_of(pos, struct bpf_async_cmd, node);
 		bpf_async_process_op(cb, cmd->op, cmd->nsec, cmd->mode);
-		kfree_nolock(cmd);
+		bpf_async_free(cmd);
 	}
 	this_cpu_write(async_cb_running, NULL);
 }

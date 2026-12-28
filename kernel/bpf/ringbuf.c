@@ -219,8 +219,7 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
 	if (attr->map_flags & ~RINGBUF_CREATE_FLAG_MASK)
 		return ERR_PTR(-EINVAL);
 
-	if (RINGBUF_FLAT && (attr->map_type == BPF_MAP_TYPE_USER_RINGBUF ||
-			     attr->map_flags & BPF_F_RB_OVERWRITE))
+	if (RINGBUF_FLAT && (attr->map_flags & BPF_F_RB_OVERWRITE))
 		return ERR_PTR(-EOPNOTSUPP);
 
 	if (attr->map_flags & BPF_F_RB_OVERWRITE) {
@@ -357,6 +356,8 @@ static int ringbuf_map_mmap_user(struct bpf_map *map, struct vm_area_struct *vma
 			 */
 			return -EPERM;
 	}
+	if (RINGBUF_FLAT)
+		return ringbuf_map_mmap_flat(rb_map->rb, vma);
 	/* remap_vmalloc_range() checks size and offset constraints */
 	return remap_vmalloc_range(vma, rb_map->rb, vma->vm_pgoff + RINGBUF_PGOFF);
 }
@@ -864,6 +865,17 @@ static int __bpf_user_ringbuf_peek(struct bpf_ringbuf *rb, void **sample, u32 *s
 
 	*sample = (void *)((uintptr_t)rb->data +
 			   (uintptr_t)((cons_pos + BPF_RINGBUF_HDR_SZ) & rb->mask));
+	if (RINGBUF_FLAT) {
+		/* The consumer owns busy and has validated the length. Only
+		 * the user VMA aliases the data. Complete a wrapped payload
+		 * in the private extension before passing it to the callback.
+		 */
+		size_t capacity = rb->mask + 1;
+		size_t tail = capacity - ((char *)*sample - rb->data);
+
+		if (sample_len > tail)
+			memcpy(rb->data + capacity, rb->data, sample_len - tail);
+	}
 	*size = sample_len;
 	return 0;
 }
