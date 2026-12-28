@@ -2440,12 +2440,12 @@ bool bpf_jit_supports_private_stack(void)
 {
 	return true;
 }
+#endif
 
 bool bpf_jit_supports_kfunc_call(void)
 {
 	return true;
 }
-#endif
 
 bool bpf_jit_supports_stack_args(void)
 {

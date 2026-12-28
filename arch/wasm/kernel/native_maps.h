@@ -164,6 +164,8 @@ static long native_mmap_bpf(struct native_task *n, struct ukn_request *req,
 		arg.ring_size = len;
 		arg.token = uk_ptr_to_gpa(arr->value + offset, len);
 	} else {
+		if (map->map_type == BPF_MAP_TYPE_USER_RINGBUF)
+			arg.flags |= UKN_MMAP_F_USER_PRODUCER;
 		arg.token = uk_ptr_to_gpa(base, 2 * PAGE_SIZE + map->max_entries);
 	}
 	err = uk_native_stage_mmap(&arg);

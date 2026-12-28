@@ -2060,7 +2060,18 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 			break;
 
 		case BPF_LD | BPF_IMM | BPF_DW:
-			emit_mov_imm64(&prog, dst_reg, insn[1].imm, insn[0].imm);
+#ifdef CONFIG_KW_BPF_JIT_X86
+			/* The flat VMALLOC_START placeholder is zero. Reserve
+			 * the full movabs width in both callback address passes
+			 * regardless of where the host maps the code pool.
+			 */
+			if (insn->src_reg == BPF_PSEUDO_FUNC) {
+				EMIT2(add_1mod(0x48, dst_reg), add_1reg(0xB8, dst_reg));
+				EMIT(insn[0].imm, 4);
+				EMIT(insn[1].imm, 4);
+			} else
+#endif
+				emit_mov_imm64(&prog, dst_reg, insn[1].imm, insn[0].imm);
 			insn++;
 			i++;
 			break;
@@ -4235,12 +4246,10 @@ out_priv_stack:
 	return prog;
 }
 
-#ifndef CONFIG_KW_BPF_JIT_X86
 bool bpf_jit_supports_kfunc_call(void)
 {
 	return true;
 }
-#endif
 
 bool bpf_jit_supports_stack_args(void)
 {
