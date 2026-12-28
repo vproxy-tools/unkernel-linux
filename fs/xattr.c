@@ -676,6 +676,19 @@ int file_setxattr(struct file *f, struct kernel_xattr_ctx *ctx)
 	return error;
 }
 
+/* An absolute path or AT_FDCWD can enter an export during the walk.
+ * Leave routing enabled until namei identifies the final filesystem.
+ */
+static int xattr_lookup(int dfd, struct filename *name, unsigned int flags,
+			struct path *path)
+{
+	int error = kwfile_route(dfd, name, false);
+
+	if (!error)
+		error = filename_lookup(dfd, name, flags, path, NULL);
+	return IS_ENABLED(CONFIG_KW_NATIVE) && error == 1 ? -EOPNOTSUPP : error;
+}
+
 int filename_setxattr(int dfd, struct filename *filename,
 		      unsigned int lookup_flags, struct kernel_xattr_ctx *ctx)
 {
@@ -683,7 +696,7 @@ int filename_setxattr(int dfd, struct filename *filename,
 	int error;
 
 retry:
-	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
+	error = xattr_lookup(dfd, filename, lookup_flags, &path);
 	if (error)
 		return error;
 	error = mnt_want_write(path.mnt);
@@ -734,9 +747,7 @@ static int path_setxattrat(int dfd, const char __user *pathname,
 		else
 			error = file_setxattr(fd_file(f), &ctx);
 	} else {
-		error = kwfile_reject(dfd, filename);
-		if (!error)
-			error = filename_setxattr(dfd, filename, lookup_flags, &ctx);
+		error = filename_setxattr(dfd, filename, lookup_flags, &ctx);
 	}
 	kvfree(ctx.kvalue);
 	return error;
@@ -836,7 +847,7 @@ ssize_t filename_getxattr(int dfd, struct filename *filename,
 	struct path path;
 	ssize_t error;
 retry:
-	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
+	error = xattr_lookup(dfd, filename, lookup_flags, &path);
 	if (error)
 		return error;
 	error = do_getxattr(mnt_idmap(path.mnt), path.dentry, ctx);
@@ -869,12 +880,6 @@ static ssize_t path_getxattrat(int dfd, const char __user *pathname,
 		return error;
 
 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
-	if (filename || dfd == AT_FDCWD) {
-		int rc = kwfile_reject(dfd, filename);
-
-		if (rc)
-			return rc;
-	}
 	if (!filename && dfd >= 0) {
 		CLASS(fd, f)(dfd);
 		if (fd_empty(f))
@@ -981,7 +986,7 @@ ssize_t filename_listxattr(int dfd, struct filename *filename,
 	struct path path;
 	ssize_t error;
 retry:
-	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
+	error = xattr_lookup(dfd, filename, lookup_flags, &path);
 	if (error)
 		return error;
 	error = listxattr(path.dentry, list, size);
@@ -1003,12 +1008,6 @@ static ssize_t path_listxattrat(int dfd, const char __user *pathname,
 		return -EINVAL;
 
 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
-	if (filename || dfd == AT_FDCWD) {
-		int rc = kwfile_reject(dfd, filename);
-
-		if (rc)
-			return rc;
-	}
 	if (!filename) {
 		CLASS(fd, f)(dfd);
 		if (fd_empty(f))
@@ -1077,7 +1076,7 @@ static int filename_removexattr(int dfd, struct filename *filename,
 	int error;
 
 retry:
-	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
+	error = xattr_lookup(dfd, filename, lookup_flags, &path);
 	if (error)
 		return error;
 	error = mnt_want_write(path.mnt);
@@ -1108,12 +1107,6 @@ static int path_removexattrat(int dfd, const char __user *pathname,
 		return error;
 
 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
-	if (filename || dfd == AT_FDCWD) {
-		int rc = kwfile_reject(dfd, filename);
-
-		if (rc)
-			return rc;
-	}
 	if (!filename) {
 		CLASS(fd, f)(dfd);
 		if (fd_empty(f))

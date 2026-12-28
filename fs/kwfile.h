@@ -57,18 +57,4 @@ static inline bool kwfile_is_host(struct file *file)
 }
 #endif
 
-static inline int kwfile_reject(int dfd, struct filename *name)
-{
-	int rc = kwfile_route(dfd, name, false);
-
-#ifdef CONFIG_KW_NATIVE
-	if (rc >= 0 && name) {
-		name->kw_active = false;
-		if (name->kw_dir && kwfile_is_host(name->kw_dir))
-			return -EOPNOTSUPP;
-	}
-#endif
-	return rc > 0 ? -EOPNOTSUPP : rc;
-}
-
 #endif
