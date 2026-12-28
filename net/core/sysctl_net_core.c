@@ -6,6 +6,9 @@
  * Added /proc/sys/net/core directory entry (empty =) ). [MS]
  */
 
+#ifdef CONFIG_KW_NATIVE
+#include <asm/bpf_code.h>
+#endif
 #include <linux/filter.h>
 #include <linux/mm.h>
 #include <linux/sysctl.h>
@@ -388,6 +391,10 @@ static int proc_dointvec_minmax_bpf_enable(const struct ctl_table *table, int wr
 	tmp.data = &jit_enable;
 	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
 	if (write && !ret) {
+#ifdef CONFIG_KW_NATIVE
+		if (jit_enable && !uk_bpf_code_enabled())
+			return -EPERM;
+#endif
 		if (jit_enable < 2 ||
 		    (jit_enable == 2 && bpf_dump_raw_ok(current_cred()))) {
 			*(int *)table->data = jit_enable;

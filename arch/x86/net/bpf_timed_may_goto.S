@@ -3,7 +3,9 @@
 
 #include <linux/export.h>
 #include <linux/linkage.h>
+#ifndef CONFIG_KW_BPF_JIT_X86
 #include <asm/nospec-branch.h>
+#endif
 
 	.code64
 	.section .text, "ax"

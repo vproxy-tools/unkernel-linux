@@ -5,6 +5,11 @@ extra-y += vmlinux.lds
 obj-y += cpu.o
 ifeq ($(CONFIG_KW_NATIVE),y)
 obj-y += native.o native_user.o native_devices.o $(if $(filter aarch64,$(KW_NATIVE)),switch-arm64.o,switch.o)
+obj-$(CONFIG_BPF_JIT) += bpf_memory.o
+CFLAGS_bpf_memory.o += -I$(KW_INCLUDE)
+ifeq ($(CONFIG_KW_BPF_JIT_X86),y)
+obj-$(CONFIG_BPF_JIT) += bpf_jit_x86.o bpf_timed_x86.o
+endif
 obj-$(CONFIG_BPF_SYSCALL) += bpf_code_test.o
 CFLAGS_native.o += -I$(KW_INCLUDE)
 CFLAGS_native_user.o += -I$(KW_INCLUDE)

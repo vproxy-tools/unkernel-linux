@@ -1547,6 +1547,13 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 	struct bpf_subprog_info *subprogs = env->subprog_info;
 	u16 stack_depth = subprogs[cur_subprog].stack_depth;
 	u16 stack_depth_extra = 0;
+	bool timed_may_goto = bpf_jit_supports_timed_may_goto() &&
+			      (!IS_ENABLED(CONFIG_KW_NATIVE) || prog->jit_requested);
+
+	if (IS_ENABLED(CONFIG_KW_NATIVE) && prog->aux->num_exentries) {
+		verbose(env, "Native BPF does not support fault recovery\n");
+		return -EOPNOTSUPP;
+	}
 
 	if (env->seen_exception && !env->exception_callback_subprog) {
 		struct bpf_insn *patch = insn_buf;
@@ -1802,7 +1809,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			goto next_insn;
 		}
 
-		if (bpf_is_may_goto_insn(insn) && bpf_jit_supports_timed_may_goto()) {
+		if (bpf_is_may_goto_insn(insn) && timed_may_goto) {
 			int stack_off_cnt = -stack_depth - 16;
 
 			/*
@@ -1819,6 +1826,9 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			 * continue iterating until the next time value is 0
 			 * after subtraction, rinse and repeat.
 			 */
+			/* Its internal register ABI cannot run in the interpreter. */
+			if (IS_ENABLED(CONFIG_KW_NATIVE))
+				prog->jit_required = true;
 			stack_depth_extra = 16;
 			insn_buf[0] = BPF_LDX_MEM(BPF_DW, BPF_REG_AX, BPF_REG_10, stack_off_cnt);
 			if (insn->off >= 0)
@@ -1958,7 +1968,8 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			insn->code = BPF_JMP | BPF_TAIL_CALL;
 
 			aux = &env->insn_aux_data[i + delta];
-			if (env->bpf_capable && !prog->blinding_requested &&
+			if (!IS_ENABLED(CONFIG_KW_NATIVE) &&
+			    env->bpf_capable && !prog->blinding_requested &&
 			    prog->jit_requested &&
 			    !bpf_map_key_poisoned(aux) &&
 			    !bpf_map_ptr_poisoned(aux) &&
@@ -2453,7 +2464,7 @@ next_insn:
 
 	env->prog->aux->stack_depth = subprogs[0].stack_depth;
 	for (i = 0; i < env->subprog_cnt; i++) {
-		int delta = bpf_jit_supports_timed_may_goto() ? 2 : 1;
+		int delta = timed_may_goto ? 2 : 1;
 		int subprog_start = subprogs[i].start;
 		int stack_slots = subprogs[i].stack_extra / 8;
 		int slots = delta, cnt = 0;
@@ -2467,7 +2478,7 @@ next_insn:
 		}
 
 		stack_depth = subprogs[i].stack_depth;
-		if (bpf_jit_supports_timed_may_goto()) {
+		if (timed_may_goto) {
 			insn_buf[cnt++] = BPF_ST_MEM(BPF_DW, BPF_REG_FP, -stack_depth,
 						     BPF_MAX_TIMED_LOOPS);
 			insn_buf[cnt++] = BPF_ST_MEM(BPF_DW, BPF_REG_FP, -stack_depth + 8, 0);

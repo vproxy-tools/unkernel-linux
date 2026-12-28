@@ -14,6 +14,7 @@
 #include <linux/memory.h>
 #include <linux/sort.h>
 #include <linux/execmem.h>
+#ifndef CONFIG_KW_BPF_JIT_X86
 #include <asm/extable.h>
 #include <asm/ftrace.h>
 #include <asm/set_memory.h>
@@ -21,6 +22,7 @@
 #include <asm/text-patching.h>
 #include <asm/unwind.h>
 #include <asm/cfi.h>
+#endif
 
 static bool all_callee_regs_used[4] = {true, true, true, true};
 
@@ -198,6 +200,7 @@ static const int reg2hex[] = {
 	[X86_REG_R12] = 4, /* R12 callee saved */
 };
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 static const int reg2pt_regs[] = {
 	[BPF_REG_0] = offsetof(struct pt_regs, ax),
 	[BPF_REG_1] = offsetof(struct pt_regs, di),
@@ -210,6 +213,7 @@ static const int reg2pt_regs[] = {
 	[BPF_REG_8] = offsetof(struct pt_regs, r14),
 	[BPF_REG_9] = offsetof(struct pt_regs, r15),
 };
+#endif
 
 /*
  * is_ereg() == true if BPF register 'reg' maps to x86-64 r8..r15
@@ -304,10 +308,12 @@ static void jit_fill_hole(void *area, unsigned int size)
 	memset(area, 0xcc, size);
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 int bpf_arch_text_invalidate(void *dst, size_t len)
 {
 	return IS_ERR_OR_NULL(text_poke_set(dst, 0xcc, len));
 }
+#endif
 
 struct jit_context {
 	int cleanup_addr; /* Epilogue code offset */
@@ -445,6 +451,7 @@ static void emit_nops(u8 **pprog, int len)
  */
 static int emit_call(u8 **prog, void *func, void *ip);
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 static void emit_fineibt(u8 **pprog, u8 *ip, u32 hash, int arity)
 {
 	u8 *prog = *pprog;
@@ -496,6 +503,15 @@ static void emit_cfi(u8 **pprog, u8 *ip, u32 hash, int arity)
 
 	*pprog = prog;
 }
+#else
+static void emit_cfi(u8 **pprog, u8 *ip, u32 hash, int arity)
+{
+	u8 *prog = *pprog;
+
+	EMIT4(0xf3, 0x0f, 0x1e, 0xfa); /* endbr64 */
+	*pprog = prog;
+}
+#endif
 
 static void emit_prologue_tail_call(u8 **pprog, bool is_subprog)
 {
@@ -606,6 +622,7 @@ static int emit_call(u8 **pprog, void *func, void *ip)
 	return emit_patch(pprog, func, ip, 0xE8);
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 static int emit_rsb_call(u8 **pprog, void *func, void *ip)
 {
 	OPTIMIZER_HIDE_VAR(func);
@@ -680,6 +697,7 @@ int bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 
 	return __bpf_arch_text_poke(ip, old_t, new_t, old_addr, new_addr);
 }
+#endif
 
 #define EMIT_LFENCE()	EMIT3(0x0F, 0xAE, 0xE8)
 
@@ -701,6 +719,7 @@ static void emit_indirect_jump(u8 **pprog, int bpf_reg, u8 *ip)
 	int reg = reg2hex[bpf_reg];
 	bool ereg = is_ereg(bpf_reg);
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 	if (cpu_feature_enabled(X86_FEATURE_INDIRECT_THUNK_ITS)) {
 		OPTIMIZER_HIDE_VAR(reg);
 		emit_jump(&prog, its_static_thunk(reg + 8*ereg), ip);
@@ -718,6 +737,11 @@ static void emit_indirect_jump(u8 **pprog, int bpf_reg, u8 *ip)
 		if (IS_ENABLED(CONFIG_MITIGATION_RETPOLINE) || IS_ENABLED(CONFIG_MITIGATION_SLS))
 			EMIT1(0xCC);		/* int3 */
 	}
+#else
+	EMIT_LFENCE();
+	__emit_indirect_jump(&prog, reg, ereg);
+	EMIT1(0xcc);
+#endif
 
 	*pprog = prog;
 }
@@ -726,6 +750,7 @@ static void emit_return(u8 **pprog, u8 *ip)
 {
 	u8 *prog = *pprog;
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 	if (cpu_wants_rethunk()) {
 		emit_jump(&prog, x86_return_thunk, ip);
 	} else {
@@ -733,6 +758,9 @@ static void emit_return(u8 **pprog, u8 *ip)
 		if (IS_ENABLED(CONFIG_MITIGATION_SLS))
 			EMIT1(0xCC);	/* int3 */
 	}
+#else
+	EMIT2(0xc3, 0xcc); /* ret; int3 */
+#endif
 
 	*pprog = prog;
 }
@@ -841,6 +869,7 @@ static void emit_bpf_tail_call_indirect(struct bpf_prog *bpf_prog,
 	*pprog = prog;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 static void emit_bpf_tail_call_direct(struct bpf_prog *bpf_prog,
 				      struct bpf_jit_poke_descriptor *poke,
 				      u8 **pprog, u8 *ip,
@@ -935,6 +964,7 @@ static void bpf_tail_call_direct_fixup(struct bpf_prog *prog)
 		mutex_unlock(&array->aux->poke_mutex);
 	}
 }
+#endif
 
 static void emit_mov_imm32(u8 **pprog, bool sign_propagate,
 			   u32 dst_reg, const u32 imm32)
@@ -1321,7 +1351,7 @@ static void emit_st_r12(u8 **pprog, u32 size, u32 dst_reg, int off, int imm)
 	emit_st_index(pprog, size, dst_reg, X86_REG_R12, off, imm);
 }
 
-static void emit_store_stack_imm64(u8 **pprog, int reg, int stack_off, u64 imm64)
+static __maybe_unused void emit_store_stack_imm64(u8 **pprog, int reg, int stack_off, u64 imm64)
 {
 	/*
 	 * mov reg, imm64
@@ -1467,6 +1497,7 @@ static int emit_atomic_ld_st_index(u8 **pprog, u32 atomic_op, u32 size,
 	return 0;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 /*
  * Metadata encoding for exception handling in JITed code.
  *
@@ -1534,6 +1565,7 @@ bool ex_handler_bpf(const struct exception_table_entry *x, struct pt_regs *regs)
 
 	return true;
 }
+#endif
 
 static void detect_reg_usage(struct bpf_insn *insn, int insn_cnt,
 			     bool *regs_used)
@@ -1619,6 +1651,7 @@ static void emit_priv_frame_ptr(u8 **pprog, void __percpu *priv_frame_ptr)
 	emit_mov_imm64(&prog, X86_REG_R9, (__force long) priv_frame_ptr >> 32,
 		       (u32) (__force long) priv_frame_ptr);
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 #ifdef CONFIG_SMP
 	/* add <r9>, gs:[<off>] */
 	EMIT2(0x65, 0x4c);
@@ -1626,6 +1659,7 @@ static void emit_priv_frame_ptr(u8 **pprog, void __percpu *priv_frame_ptr)
 	EMIT((u32)(unsigned long)&this_cpu_off, 4);
 #endif
 
+#endif
 	*pprog = prog;
 }
 
@@ -1641,6 +1675,7 @@ static void emit_priv_frame_ptr(u8 **pprog, void __percpu *priv_frame_ptr)
 #define PRIV_STACK_GUARD_SZ    8
 #define PRIV_STACK_GUARD_VAL   0xEB9F12345678eb9fULL
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 static int emit_spectre_bhb_barrier(u8 **pprog, u8 *ip,
 				    struct bpf_prog *bpf_prog)
 {
@@ -1682,6 +1717,7 @@ static int emit_spectre_bhb_barrier(u8 **pprog, u8 *ip,
 	*pprog = prog;
 	return 0;
 }
+#endif
 
 /*
  * Rebase the __arena args of a kfunc call to arena kernel addresses,
@@ -1783,6 +1819,9 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 
 	detect_reg_usage(insn, insn_cnt, callee_regs_used);
 
+#ifdef CONFIG_KW_BPF_JIT_X86
+	stack_depth = native_stack_depth(stack_depth, callee_regs_used, out_stack_arg_cnt);
+#endif
 	emit_prologue(&prog, image, stack_depth,
 		      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
 		      bpf_is_subprog(bpf_prog), bpf_prog->aux->exception_cb);
@@ -1861,7 +1900,7 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 		u32 dst_reg = insn->dst_reg;
 		u32 src_reg = insn->src_reg;
 		u8 b2 = 0, b3 = 0;
-		u8 *start_of_ldx;
+		u8 *start_of_ldx __maybe_unused;
 		s64 jmp_offset;
 		s32 insn_off;
 		u8 jmp_cond;
@@ -1932,6 +1971,7 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 				EMIT3(0x0F, 0x44, add_2reg(0xC0, AUX_REG, dst_reg));
 				break;
 			} else if (insn_is_mov_percpu_addr(insn)) {
+#ifndef CONFIG_KW_BPF_JIT_X86
 				/* mov <dst>, <src> (if necessary) */
 				EMIT_mov(dst_reg, src_reg);
 #ifdef CONFIG_SMP
@@ -1939,6 +1979,9 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 				EMIT2(0x65, add_2mod(0x48, 0, dst_reg));
 				EMIT3(0x03, add_2reg(0x04, 0, dst_reg), 0x25);
 				EMIT((u32)(unsigned long)&this_cpu_off, 4);
+#endif
+#else
+				return -EOPNOTSUPP;
 #endif
 				break;
 			}
@@ -2349,6 +2392,7 @@ st:			insn_off = insn->off;
 				emit_stx_r12(&prog, BPF_SIZE(insn->code), dst_reg, src_reg, insn->off);
 			}
 populate_extable:
+#ifndef CONFIG_KW_BPF_JIT_X86
 			{
 				struct exception_table_entry *ex;
 				u8 *_insn = image + proglen + (start_of_ldx - temp);
@@ -2416,6 +2460,9 @@ populate_extable:
 
 				ex->data |= FIELD_PREP(DATA_ARENA_OFFSET_MASK, insn->off);
 			}
+#else
+			return -EOPNOTSUPP;
+#endif
 			break;
 
 			/* LDX: dst_reg = *(u8*)(src_reg + off) */
@@ -2451,6 +2498,7 @@ populate_extable:
 
 			if (BPF_MODE(insn->code) == BPF_PROBE_MEM ||
 			    BPF_MODE(insn->code) == BPF_PROBE_MEMSX) {
+#ifndef CONFIG_KW_BPF_JIT_X86
 				/* Conservatively check that src_reg + insn->off is a kernel address:
 				 *   src_reg + insn->off > TASK_SIZE_MAX + PAGE_SIZE
 				 *   and
@@ -2497,12 +2545,16 @@ populate_extable:
 				/* populate jmp_offset for JAE above to jump to start_of_ldx */
 				start_of_ldx = prog;
 				end_of_jmp[-1] = start_of_ldx - end_of_jmp;
+#else
+				return -EOPNOTSUPP;
+#endif
 			}
 			if (BPF_MODE(insn->code) == BPF_PROBE_MEMSX ||
 			    BPF_MODE(insn->code) == BPF_MEMSX)
 				emit_ldsx(&prog, BPF_SIZE(insn->code), dst_reg, src_reg, insn_off);
 			else
 				emit_ldx(&prog, BPF_SIZE(insn->code), dst_reg, src_reg, insn_off);
+#ifndef CONFIG_KW_BPF_JIT_X86
 			if (BPF_MODE(insn->code) == BPF_PROBE_MEM ||
 			    BPF_MODE(insn->code) == BPF_PROBE_MEMSX) {
 				struct exception_table_entry *ex;
@@ -2548,6 +2600,7 @@ populate_extable:
 				ex->fixup = FIELD_PREP(FIXUP_INSN_LEN_MASK, prog - start_of_ldx) |
 					    FIELD_PREP(FIXUP_REG_MASK, reg2pt_regs[dst_reg]);
 			}
+#endif
 			break;
 
 		case BPF_STX | BPF_ATOMIC | BPF_B:
@@ -2663,6 +2716,11 @@ populate_extable:
 				ip += 2;
 			}
 			ip += x86_call_depth_emit_accounting(&prog, func, ip);
+#ifdef CONFIG_KW_BPF_JIT_X86
+			/* The sizing passes have no runtime IP in a PIE kernel. */
+			if (!image)
+				ip = func;
+#endif
 			if (emit_call(&prog, func, ip))
 				return -EINVAL;
 			if (priv_frame_ptr)
@@ -2672,6 +2730,7 @@ populate_extable:
 
 		case BPF_JMP | BPF_TAIL_CALL:
 			if (imm32)
+#ifndef CONFIG_KW_BPF_JIT_X86
 				emit_bpf_tail_call_direct(bpf_prog,
 							  &bpf_prog->aux->poke_tab[imm32 - 1],
 							  &prog,
@@ -2679,6 +2738,9 @@ populate_extable:
 							  callee_regs_used,
 							  stack_depth,
 							  ctx);
+#else
+				return -EOPNOTSUPP;
+#endif
 			else
 				emit_bpf_tail_call_indirect(bpf_prog,
 							    &prog,
@@ -2939,8 +3001,12 @@ emit_jmp:
 			ctx->cleanup_addr = proglen;
 			if (bpf_prog_was_classic(bpf_prog) &&
 			    !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN)) {
+#ifndef CONFIG_KW_BPF_JIT_X86
 				if (emit_spectre_bhb_barrier(&prog, ip, bpf_prog))
 					return -EINVAL;
+#else
+				return -EOPNOTSUPP;
+#endif
 			}
 			/* Deallocate outgoing args 7+ area. */
 			emit_add_rsp(&prog, outgoing_rsp);
@@ -3003,6 +3069,7 @@ emit_jmp:
 	return proglen;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 static void clean_stack_garbage(const struct btf_func_model *m,
 				u8 **pprog, int nr_stack_slots,
 				int stack_size)
@@ -3925,6 +3992,7 @@ int arch_prepare_bpf_dispatcher(void *image, void *buf, s64 *funcs, int num_func
 	sort(funcs, num_funcs, sizeof(funcs[0]), cmp_ips, NULL);
 	return emit_bpf_dispatcher(&prog, 0, num_funcs - 1, funcs, image, buf);
 }
+#endif
 
 static void priv_stack_init_guard(void __percpu *priv_stack_ptr, int alloc_size)
 {
@@ -3986,6 +4054,12 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 
 	if (!prog->jit_requested)
 		return prog;
+#ifdef CONFIG_KW_BPF_JIT_X86
+	if (prog->aux->num_exentries || prog->aux->exception_boundary ||
+	    prog->aux->exception_cb || prog->aux->arena ||
+	    prog->aux->jits_use_priv_stack || prog->aux->priv_stack_ptr)
+		return prog;
+#endif
 
 	jit_data = prog->aux->jit_data;
 	if (!jit_data) {
@@ -4112,7 +4186,9 @@ out_image:
 				goto out_image;
 			}
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 			bpf_tail_call_direct_fixup(prog);
+#endif
 		} else {
 			jit_data->addrs = addrs;
 			jit_data->ctx = ctx;
@@ -4159,16 +4235,19 @@ out_priv_stack:
 	return prog;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 bool bpf_jit_supports_kfunc_call(void)
 {
 	return true;
 }
+#endif
 
 bool bpf_jit_supports_stack_args(void)
 {
 	return true;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 bool bpf_jit_supports_arena_args(void)
 {
 	return true;
@@ -4181,16 +4260,19 @@ void *bpf_arch_text_copy(void *dst, void *src, size_t len)
 	return dst;
 }
 
+#endif
 /* Indicate the JIT backend supports mixing bpf2bpf and tailcalls. */
 bool bpf_jit_supports_subprog_tailcalls(void)
 {
 	return true;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 bool bpf_jit_supports_percpu_insn(void)
 {
 	return true;
 }
+#endif
 
 void bpf_jit_free(struct bpf_prog *prog)
 {
@@ -4206,8 +4288,14 @@ void bpf_jit_free(struct bpf_prog *prog)
 		 * before freeing it.
 		 */
 		if (jit_data) {
+#ifdef CONFIG_KW_BPF_JIT_X86
+			/* An aborted subprogram has never been published. */
+			jit_data->header->size = jit_data->rw_header->size;
+			kvfree(jit_data->rw_header);
+#else
 			bpf_jit_binary_pack_finalize(jit_data->header,
 						     jit_data->rw_header);
+#endif
 			kvfree(jit_data->addrs);
 			kfree(jit_data);
 		}
@@ -4227,6 +4315,7 @@ void bpf_jit_free(struct bpf_prog *prog)
 	bpf_prog_unlock_free(prog);
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 bool bpf_jit_supports_exceptions(void)
 {
 	/* We unwind through both kernel frames (starting from within bpf_throw
@@ -4336,12 +4425,15 @@ u64 bpf_arch_uaddress_limit(void)
 	return 0;
 }
 
+#endif
 bool bpf_jit_supports_timed_may_goto(void)
 {
 	return true;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_X86
 bool bpf_jit_supports_fsession(void)
 {
 	return true;
 }
+#endif

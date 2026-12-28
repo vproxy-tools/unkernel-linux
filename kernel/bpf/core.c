@@ -896,6 +896,7 @@ DEFINE_STATIC_CALL_NULL(bpf_arch_pred_flush, bpf_arch_pred_flush);
  */
 DEFINE_STATIC_KEY_FALSE(bpf_pred_flush_enabled);
 
+#ifndef CONFIG_KW_NATIVE
 #define BPF_PROG_SIZE_TO_NBITS(size)	(round_up(size, BPF_PROG_CHUNK_SIZE) / BPF_PROG_CHUNK_SIZE)
 
 static DEFINE_MUTEX(pack_mutex);
@@ -1082,6 +1083,8 @@ out:
 	mutex_unlock(&pack_mutex);
 }
 
+#endif /* !CONFIG_KW_NATIVE */
+
 static atomic_long_t bpf_jit_current;
 
 /* Can be overridden by an arch's JIT compiler if it has a custom,
@@ -1124,6 +1127,7 @@ void bpf_jit_uncharge_modmem(u32 size)
 	atomic_long_sub(size, &bpf_jit_current);
 }
 
+#ifndef CONFIG_KW_NATIVE
 void *bpf_jit_alloc_exec(unsigned long size)
 {
 	return execmem_alloc(EXECMEM_BPF, size);
@@ -1133,6 +1137,8 @@ void bpf_jit_free_exec(void *addr)
 {
 	execmem_free(addr);
 }
+
+#endif
 
 struct bpf_binary_header *
 bpf_jit_binary_alloc(unsigned int proglen, u8 **image_ptr,
@@ -1246,7 +1252,7 @@ int bpf_jit_binary_pack_finalize(struct bpf_binary_header *ro_header,
 	kvfree(rw_header);
 
 	if (IS_ERR(ptr)) {
-		bpf_prog_pack_free(ro_header, ro_header->size);
+		bpf_jit_binary_pack_free(ro_header, NULL);
 		return PTR_ERR(ptr);
 	}
 	return 0;
