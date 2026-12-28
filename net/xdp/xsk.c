@@ -1631,6 +1631,10 @@ static int xsk_bind(struct socket *sock, struct sockaddr_unsized *addr, int addr
 		      XDP_USE_NEED_WAKEUP | XDP_USE_SG))
 		return -EINVAL;
 
+	if (IS_ENABLED(CONFIG_KW_NATIVE) &&
+	    (flags & (XDP_SHARED_UMEM | XDP_ZEROCOPY | XDP_USE_SG)))
+		return -EOPNOTSUPP;
+
 	bound_dev_if = READ_ONCE(sk->sk_bound_dev_if);
 	if (bound_dev_if && bound_dev_if != sxdp->sxdp_ifindex)
 		return -EINVAL;

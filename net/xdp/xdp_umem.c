@@ -46,6 +46,17 @@ static void xdp_umem_addr_unmap(struct xdp_umem *umem)
 static int xdp_umem_addr_map(struct xdp_umem *umem, struct page **pages,
 			     u32 nr_pages)
 {
+	/* Flat vmap cannot alias discontiguous user pages. Treat this
+	 * as an ordinary registration failure, not a vmap warning.
+	 */
+	if (IS_ENABLED(CONFIG_VMALLOC_FLAT)) {
+		u32 i;
+
+		for (i = 1; i < nr_pages; i++)
+			if (page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i)
+				return -ENOMEM;
+	}
+
 	umem->addrs = vmap(pages, nr_pages, VM_MAP, PAGE_KERNEL);
 	if (!umem->addrs)
 		return -ENOMEM;
@@ -109,17 +120,16 @@ static int xdp_umem_pin_pages(struct xdp_umem *umem, unsigned long address)
 
 	if (npgs != umem->npgs) {
 		if (npgs >= 0) {
-			umem->npgs = npgs;
+			/* Keep the full charge for xdp_umem_unaccount_pages(). */
+			unpin_user_pages_dirty_lock(umem->pgs, npgs, true);
 			err = -ENOMEM;
-			goto out_pin;
+		} else {
+			err = npgs;
 		}
-		err = npgs;
 		goto out_pgs;
 	}
 	return 0;
 
-out_pin:
-	xdp_umem_unpin_pages(umem);
 out_pgs:
 	kvfree(umem->pgs);
 	umem->pgs = NULL;
@@ -176,6 +186,9 @@ static int xdp_umem_reg(struct xdp_umem *umem, struct xdp_umem_reg *mr)
 
 	if (mr->flags & ~XDP_UMEM_FLAGS_VALID)
 		return -EINVAL;
+
+	if (IS_ENABLED(CONFIG_KW_NATIVE) && unaligned_chunks)
+		return -EOPNOTSUPP;
 
 	if (!unaligned_chunks && !is_power_of_2(chunk_size))
 		return -EINVAL;
