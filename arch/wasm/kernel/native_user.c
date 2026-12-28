@@ -15,6 +15,7 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/if.h>
+#include <linux/if_tun.h>
 #include <linux/ethtool.h>
 #include <linux/filter.h>
 #include <linux/blkdev.h>
@@ -2957,6 +2958,42 @@ static long native_ioctl(struct native_task *n, struct ukn_request *req,
 	BUILD_BUG_ON(sizeof(struct termios2) != 44);
 	BUILD_BUG_ON(sizeof(struct winsize) != 8);
 	switch (cmd) {
+#ifdef CONFIG_TUN
+	case TUNSETIFF:
+	case TUNSETFILTEREBPF:
+	case TUNSETSTEERINGEBPF: {
+		CLASS(fd, ref)(fd);
+		unsigned long area;
+
+		if (fd_empty(ref) || IS_ERR(tun_get_socket(fd_file(ref))))
+			return -ENOTTY;
+		len = cmd == TUNSETIFF ? sizeof(struct ifreq) : sizeof(int);
+		if (req->input_len != len)
+			return -EPROTO;
+		area = vm_mmap(NULL, 0, len, PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+		if (IS_ERR_VALUE(area))
+			return area;
+		ret = -EFAULT;
+		if (!copy_to_user((void __user *)area, slot->data, len)) {
+			struct file *file = fd_file(ref);
+
+			ret = security_file_ioctl(file, cmd, area);
+			if (!ret)
+				ret = file->f_op->unlocked_ioctl(file, cmd, area);
+		}
+		if (!ret && cmd == TUNSETIFF) {
+			if (copy_from_user(slot->data, (void __user *)area, len)) {
+				ret = -EFAULT;
+			} else {
+				resp->arg = 2;
+				resp->len = len;
+			}
+		}
+		vm_munmap(area, len);
+		return ret;
+	}
+#endif
 	case TCGETS2:
 		len = sizeof(struct termios2);
 		break;

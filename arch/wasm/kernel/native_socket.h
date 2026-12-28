@@ -6,6 +6,7 @@
 #include <linux/in.h>
 #include <linux/in6.h>
 #include <linux/netlink.h>
+#include <linux/netfilter_ipv4/ip_tables.h>
 #include <linux/socket.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
@@ -336,6 +337,41 @@ static long native_socket_option(struct native_task *n, const struct ukn_request
 		vm_munmap(area, cap + bytes);
 		return ret;
 	}
+#ifdef CONFIG_IP_NF_IPTABLES_LEGACY
+	/* ipt_replace has one nested output. Keep the caller's address on
+	 * the host and collect the previous rules' counters in guest memory.
+	 */
+	if (nr == NATIVE_NR(setsockopt) && level == SOL_IP && name == IPT_SO_SET_REPLACE) {
+		struct ipt_replace *r = (void *)slot->data;
+		unsigned long area;
+		u32 bytes;
+
+		if (sock->sk->sk_family != AF_INET || kwsock_is_host(READ_ONCE(sock->ops)))
+			return -ENOPROTOOPT;
+		if (cap < sizeof(*r) || req->input_len != cap ||
+		    (int)READ_ONCE(slot->args[4]) != cap || !r->num_counters ||
+		    r->num_counters > UKN_DATA_SIZE / sizeof(struct xt_counters))
+			return -EINVAL;
+		bytes = r->num_counters * sizeof(struct xt_counters);
+		area = vm_mmap(NULL, 0, bytes, PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+		if (IS_ERR_VALUE(area))
+			return area;
+		r->counters = (void __user *)area;
+		ret = do_sock_setsockopt(sock, false, level, name,
+					 KERNEL_SOCKPTR(r), cap);
+		if (!ret) {
+			if (copy_from_user(slot->data, (void __user *)area, bytes)) {
+				ret = -EFAULT;
+			} else {
+				resp->arg = 3;
+				resp->len = bytes;
+			}
+		}
+		vm_munmap(area, bytes);
+		return ret;
+	}
+#endif
 	if (!native_socket_option_allowed(sock, level, name))
 		return -ENOPROTOOPT;
 	if (nr == NATIVE_NR(setsockopt)) {

@@ -138,6 +138,13 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 		case BPF_SK_LOOKUP:
 		case BPF_NETFILTER:
 		case BPF_FLOW_DISSECTOR:
+		case BPF_NETKIT_PRIMARY:
+		case BPF_NETKIT_PEER:
+		case BPF_CGROUP_UNIX_CONNECT:
+		case BPF_CGROUP_UNIX_SENDMSG:
+		case BPF_CGROUP_UNIX_RECVMSG:
+		case BPF_CGROUP_UNIX_GETSOCKNAME:
+		case BPF_CGROUP_UNIX_GETPEERNAME:
 		case BPF_CGROUP_INET_INGRESS:
 		case BPF_CGROUP_INET_EGRESS:
 		case BPF_CGROUP_DEVICE:
