@@ -185,7 +185,9 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 				return -EAFNOSUPPORT;
 			if (kind != SOCK_STREAM && kind != SOCK_DGRAM)
 				return -ESOCKTNOSUPPORT;
-			if (protocol && protocol != expected)
+			if (protocol && protocol != expected &&
+			    !(kind == SOCK_DGRAM && protocol ==
+			      (first == AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6)))
 				return -EPROTONOSUPPORT;
 		}
 		flags = type & ~SOCK_TYPE_MASK;

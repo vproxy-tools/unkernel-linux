@@ -23,7 +23,9 @@ static bool native_message_socket(struct socket *sock)
 		return true;
 #endif
 	return (sock->type == SOCK_STREAM && sk->sk_protocol == IPPROTO_TCP) ||
-	       (sock->type == SOCK_DGRAM && sk->sk_protocol == IPPROTO_UDP);
+	       (sock->type == SOCK_DGRAM &&
+		(sk->sk_protocol == IPPROTO_UDP || sk->sk_protocol ==
+		 (sk->sk_family == AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6)));
 }
 
 /* Native proxy does not pass FDs or pidfds across AF_UNIX sockets. */
