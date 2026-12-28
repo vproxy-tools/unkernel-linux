@@ -16,6 +16,8 @@
 
 #define RINGBUF_CREATE_FLAG_MASK (BPF_F_NUMA_NODE | BPF_F_RB_OVERWRITE)
 
+#define RINGBUF_FLAT (IS_ENABLED(CONFIG_KW_NATIVE) && IS_ENABLED(CONFIG_VMALLOC_FLAT))
+
 /* non-mmap()'able part of bpf_ringbuf (everything up to consumer page) */
 #define RINGBUF_PGOFF \
 	(offsetof(struct bpf_ringbuf, consumer_pos) >> PAGE_SHIFT)
@@ -101,6 +103,24 @@ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
 	struct bpf_ringbuf *rb;
 	size_t array_size;
 	int i;
+
+	if (RINGBUF_FLAT) {
+		size_t size;
+
+		/* The kernel cannot alias the data pages. Reserve a linear
+		 * extension for the part of a sample that wraps. Only the
+		 * first copy is ever mapped into userspace.
+		 */
+		if (check_mul_overflow(data_sz, 2, &size) ||
+		    check_add_overflow(size, RINGBUF_NR_META_PAGES * PAGE_SIZE, &size) ||
+		    get_order(size) > MAX_PAGE_ORDER)
+			return NULL;
+
+		rb = alloc_pages_exact(size, flags);
+		if (rb)
+			rb->nr_pages = size >> PAGE_SHIFT;
+		return rb;
+	}
 
 	/* Each data page is mapped twice to allow "virtual"
 	 * continuous read of samples wrapping around the end of ring
@@ -199,6 +219,10 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
 	if (attr->map_flags & ~RINGBUF_CREATE_FLAG_MASK)
 		return ERR_PTR(-EINVAL);
 
+	if (RINGBUF_FLAT && (attr->map_type == BPF_MAP_TYPE_USER_RINGBUF ||
+			     attr->map_flags & BPF_F_RB_OVERWRITE))
+		return ERR_PTR(-EOPNOTSUPP);
+
 	if (attr->map_flags & BPF_F_RB_OVERWRITE) {
 		if (attr->map_type != BPF_MAP_TYPE_RINGBUF)
 			return ERR_PTR(-EINVAL);
@@ -228,6 +252,11 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
 static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
 {
 	irq_work_sync(&rb->work);
+
+	if (RINGBUF_FLAT) {
+		free_pages_exact(rb, (size_t)rb->nr_pages << PAGE_SHIFT);
+		return;
+	}
 
 	/* copy pages pointer and nr_pages to local variable, as we are going
 	 * to unmap rb itself with vunmap() below
@@ -272,6 +301,30 @@ static int ringbuf_map_get_next_key(struct bpf_map *map, void *key,
 	return -ENOTSUPP;
 }
 
+static int ringbuf_map_mmap_flat(struct bpf_ringbuf *rb, struct vm_area_struct *vma)
+{
+	unsigned long data_pages = (rb->mask + 1) >> PAGE_SHIFT;
+	unsigned long limit = RINGBUF_POS_PAGES + 2 * data_pages;
+	unsigned long off = vma->vm_pgoff;
+	unsigned long addr;
+	int err;
+
+	if (off >= limit || vma_pages(vma) > limit - off)
+		return -EINVAL;
+
+	for (addr = vma->vm_start; addr < vma->vm_end; addr += PAGE_SIZE, off++) {
+		unsigned long idx = off;
+
+		if (idx >= RINGBUF_POS_PAGES + data_pages)
+			idx -= data_pages;
+		err = vm_insert_page(vma, addr, virt_to_page(rb) + RINGBUF_PGOFF + idx);
+		if (err)
+			return err;
+	}
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return 0;
+}
+
 static int ringbuf_map_mmap_kern(struct bpf_map *map, struct vm_area_struct *vma)
 {
 	struct bpf_ringbuf_map *rb_map;
@@ -283,6 +336,8 @@ static int ringbuf_map_mmap_kern(struct bpf_map *map, struct vm_area_struct *vma
 		if (vma->vm_pgoff != 0 || vma->vm_end - vma->vm_start != PAGE_SIZE)
 			return -EPERM;
 	}
+	if (RINGBUF_FLAT)
+		return ringbuf_map_mmap_flat(rb_map->rb, vma);
 	/* remap_vmalloc_range() checks size and offset constraints */
 	return remap_vmalloc_range(vma, rb_map->rb,
 				   vma->vm_pgoff + RINGBUF_PGOFF);
@@ -368,6 +423,8 @@ static u64 ringbuf_map_mem_usage(const struct bpf_map *map)
 
 	rb = container_of(map, struct bpf_ringbuf_map, map)->rb;
 	usage += (u64)rb->nr_pages << PAGE_SHIFT;
+	if (RINGBUF_FLAT)
+		return usage;
 	nr_meta_pages = RINGBUF_NR_META_PAGES;
 	nr_data_pages = map->max_entries >> PAGE_SHIFT;
 	usage += (nr_meta_pages + 2 * nr_data_pages) * sizeof(struct page *);
@@ -568,6 +625,17 @@ static void bpf_ringbuf_commit(void *sample, u64 flags, bool discard)
 	new_len = hdr->len ^ BPF_RINGBUF_BUSY_BIT;
 	if (discard)
 		new_len |= BPF_RINGBUF_DISCARD_BIT;
+
+	if (RINGBUF_FLAT && !discard) {
+		char *end = rb->data + ringbuf_total_data_sz(rb);
+		size_t tail = end - (char *)sample;
+
+		/* pending_pos prevents a second wrap while this sample is
+		 * busy. Publish the wrapped payload before clearing BUSY.
+		 */
+		if (unlikely(new_len > tail))
+			memcpy(rb->data, end, new_len - tail);
+	}
 
 	/* update record header with correct final size prefix */
 	xchg(&hdr->len, new_len);
