@@ -16,6 +16,7 @@ CFLAGS_bpf_jit_arm64.o += -I$(src)/bpf_arm64
 CFLAGS_bpf_insn_arm64.o += -I$(src)/bpf_arm64
 endif
 obj-$(CONFIG_BPF_SYSCALL) += bpf_code_test.o
+obj-$(CONFIG_XDP_SOCKETS) += kwumem.o
 CFLAGS_native.o += -I$(KW_INCLUDE)
 CFLAGS_native_user.o += -I$(KW_INCLUDE)
 CFLAGS_native_devices.o += -I$(KW_INCLUDE)

@@ -1616,7 +1616,7 @@ int uk_native_prlimit(unsigned int resource, const struct rlimit *new_rlim,
 	struct rlimit copy;
 
 	if (new_rlim && resource != RLIMIT_NOFILE && resource != RLIMIT_NPROC &&
-	    resource != RLIMIT_FSIZE)
+	    resource != RLIMIT_FSIZE && resource != RLIMIT_MEMLOCK)
 		return -EOPNOTSUPP;
 	if (new_rlim)
 		copy = *new_rlim;

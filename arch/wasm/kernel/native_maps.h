@@ -5,6 +5,10 @@
 #ifdef CONFIG_BPF_SYSCALL
 #include <asm/native_bpf.h>
 #endif
+#ifdef CONFIG_XDP_SOCKETS
+#include <linux/if_xdp.h>
+#include "kwumem.h"
+#endif
 
 /*
  * The host VMA carries a VM-wide token, never a guest fd. Threads share
@@ -18,6 +22,8 @@ struct native_mapping {
 	unsigned long token;
 	loff_t start;
 	bool ring_writer;
+	struct page **pages;
+	unsigned long nr_pages;
 };
 
 /* Separate from the fd mutex: an access during a host continuation can
@@ -44,6 +50,9 @@ static void native_map_put_file(struct native_mapping *map)
 		atomic64_dec(&bpf->writecnt);
 	}
 #endif
+	while (map->nr_pages)
+		put_page(map->pages[--map->nr_pages]);
+	kvfree(map->pages);
 	fput(map->file);
 }
 
@@ -85,7 +94,8 @@ static void native_maps_exit(struct native_family *family)
 }
 
 static long native_register_map(struct native_family *family, struct file *file,
-				loff_t start, bool ring_writer)
+				loff_t start, bool ring_writer,
+				struct page **pages, unsigned long nr_pages)
 {
 	struct native_mapping *map;
 	long ret;
@@ -107,6 +117,8 @@ static long native_register_map(struct native_family *family, struct file *file,
 	map->file = get_file(file);
 	map->start = start;
 	map->ring_writer = ring_writer;
+	map->pages = pages;
+	map->nr_pages = nr_pages;
 	list_add(&map->link, &family->maps);
 	native_map_count++;
 	return map->token;
@@ -137,7 +149,7 @@ static long native_mmap_ring(struct native_task *n, struct ukn_request *req,
 	area = vm_mmap(file, 0, len, prot, MAP_SHARED, offset);
 	if (IS_ERR_VALUE(area))
 		return area;
-	token = native_register_map(n->runtime->family, file, offset, writer);
+	token = native_register_map(n->runtime->family, file, offset, writer, NULL, 0);
 	if (token > 0 && writer)
 		atomic64_inc(&map->writecnt);
 	vm_munmap(area, len);
@@ -151,6 +163,109 @@ static long native_mmap_ring(struct native_task *n, struct ukn_request *req,
 	}
 	resp->arg = UKN_MMAP_F_NOEXEC;
 	return token;
+}
+#endif
+
+#ifdef CONFIG_XDP_SOCKETS
+/* Only the flat XSK queues and kwumem device may export a linear extent.
+ * Run the file's mmap checks first, hold the exact pages across host VMA
+ * splits, and keep the socket or allocation alive until DROP_MAP.
+ */
+static long native_mmap_linear(struct native_task *n, struct ukn_request *req,
+			       struct ukn_response *resp, struct file *file,
+			       unsigned long len, unsigned long prot, u64 offset)
+{
+	struct uk_native_mmap_arg arg = {
+		.task = n->task, .id = req->id, .slot = n->slot, .generation = n->generation,
+		.flags = UKN_MMAP_F_NOEXEC |
+			 (file->f_op == &kwumem_fops ? UKN_MMAP_F_UMEM : UKN_MMAP_F_XSK) |
+			 (prot & PROT_WRITE ? UKN_MMAP_F_SHARED_WRITE : 0),
+		.ring_size = len,
+	};
+	unsigned long area, nr = len >> PAGE_SHIFT;
+	struct page **pages;
+	long ret, got;
+	int err;
+
+	if (len > U32_MAX)
+		return -EINVAL;
+	area = vm_mmap(file, 0, len, prot, MAP_SHARED, offset);
+	if (IS_ERR_VALUE(area))
+		return area;
+	pages = kvmalloc_array(nr, sizeof(*pages), GFP_KERNEL);
+	if (!pages) {
+		vm_munmap(area, len);
+		return -ENOMEM;
+	}
+	got = get_user_pages_unlocked(area, nr, pages, 0);
+	vm_munmap(area, len);
+	ret = got < 0 ? got : -EFAULT;
+	if (got != nr)
+		goto out;
+	for (unsigned long i = 1; i < nr; i++)
+		if (page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i)
+			goto out;
+
+	arg.token = uk_ptr_to_gpa(page_address(pages[0]), len);
+	ret = native_register_map(n->runtime->family, file, offset, false, pages, nr);
+	if (ret < 0)
+		goto out;
+	err = uk_native_stage_mmap(&arg);
+	if (err) {
+		native_drop_map(ret);
+		return err;
+	}
+	resp->arg = UKN_MMAP_F_NOEXEC;
+	return ret;
+
+out:
+	while (got > 0)
+		put_page(pages[--got]);
+	kvfree(pages);
+	return ret;
+}
+
+/* Host userspace passed a byte range in a live kwumem VMA. Map that
+ * range temporarily into this guest task so ordinary XDP_UMEM_REG pins
+ * its pages and charges RLIMIT_MEMLOCK. Never dereference a host pointer.
+ */
+static int native_umem_reg(struct native_task *n, struct socket *sock,
+			   struct ukn_slot *slot, unsigned int len)
+{
+	struct ukn_umem_range range;
+	struct native_mapping *map;
+	struct xdp_umem_reg reg = {};
+	struct file *file;
+	unsigned long area;
+	u64 offset, bytes;
+	int ret;
+
+	if (len < offsetofend(struct xdp_umem_reg, flags))
+		return -EINVAL;
+	len = min_t(size_t, len, sizeof(reg));
+	memcpy(&reg, slot->data, len);
+	memcpy(&range, slot->sock.addr, sizeof(range));
+	scoped_guard(mutex, &native_map_lock) {
+		map = xa_load(&native_maps, reg.addr);
+		if (!map || map->owner != n->runtime->family ||
+		    map->file->f_op != &kwumem_fops)
+			return -EFAULT;
+		bytes = (u64)map->nr_pages << PAGE_SHIFT;
+		if (!PAGE_ALIGNED(range.offset) || range.offset >= bytes ||
+		    !reg.len || reg.len > bytes - range.offset)
+			return -EINVAL;
+		offset = map->start + range.offset;
+		file = get_file(map->file);
+	}
+	area = vm_mmap(file, 0, reg.len, PROT_READ | PROT_WRITE, MAP_SHARED, offset);
+	fput(file);
+	if (IS_ERR_VALUE(area))
+		return area;
+	reg.addr = area;
+	ret = do_sock_setsockopt(sock, false, SOL_XDP, XDP_UMEM_REG,
+				 KERNEL_SOCKPTR(&reg), len);
+	vm_munmap(area, reg.len);
+	return ret;
 }
 #endif
 
@@ -196,6 +311,14 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	file = fd_file(ref);
 	if (!(file->f_mode & FMODE_READ))
 		return -EACCES;
+#ifdef CONFIG_XDP_SOCKETS
+	if (file->f_op == &kwumem_fops ||
+	    (sock_from_file(file) && sock_from_file(file)->sk->sk_family == AF_XDP)) {
+		if ((flags & MAP_TYPE) != MAP_SHARED)
+			return -EINVAL;
+		return native_mmap_linear(n, req, resp, file, len, prot, offset);
+	}
+#endif
 #ifdef CONFIG_BPF_SYSCALL
 	if (file->f_op == &bpf_map_fops) {
 		if ((flags & MAP_TYPE) != MAP_SHARED)
@@ -240,7 +363,7 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	/* Only a staged host file supplies a coherent shared mapping. */
 	if ((flags & MAP_TYPE) == MAP_SHARED)
 		return -ENODEV;
-	ret = native_register_map(n->runtime->family, file, offset, false);
+	ret = native_register_map(n->runtime->family, file, offset, false, NULL, 0);
 	if (ret > 0)
 		resp->arg = noexec ? UKN_MMAP_F_NOEXEC : 0;
 	return ret;

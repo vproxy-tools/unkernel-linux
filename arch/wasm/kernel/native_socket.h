@@ -173,6 +173,11 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
 				return -ESOCKTNOSUPPORT;
 			if (first == AF_NETLINK && protocol != NETLINK_ROUTE)
 				return -EPROTONOSUPPORT;
+		} else if (IS_ENABLED(CONFIG_XDP_SOCKETS) && first == AF_XDP) {
+			if (kind != SOCK_RAW)
+				return -ESOCKTNOSUPPORT;
+			if (protocol)
+				return -EPROTONOSUPPORT;
 		} else if (first == AF_VSOCK) {
 			if (kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET)
 				return -ESOCKTNOSUPPORT;
@@ -259,6 +264,10 @@ static bool native_socket_option_allowed(struct socket *sock, int level, int nam
 		return name <= SO_RCVMARK && name != SO_ATTACH_FILTER &&
 		       name != SO_ATTACH_REUSEPORT_CBPF &&
 		       name != SO_ZEROCOPY;
+#ifdef CONFIG_XDP_SOCKETS
+	case SOL_XDP:
+		return sock->sk->sk_family == AF_XDP;
+#endif
 	case SOL_TCP:
 		return name <= TCP_TX_DELAY && name != TCP_ZEROCOPY_RECEIVE && name != TCP_ULP;
 	case SOL_UDP:
@@ -329,6 +338,10 @@ static long native_socket_option(struct native_task *n, const struct ukn_request
 	if (nr == NATIVE_NR(setsockopt)) {
 		if ((int)READ_ONCE(slot->args[4]) != cap || req->input_len != cap)
 			return -EINVAL;
+#ifdef CONFIG_XDP_SOCKETS
+		if (level == SOL_XDP && name == XDP_UMEM_REG)
+			return native_umem_reg(n, sock, slot, cap);
+#endif
 		return do_sock_setsockopt(sock, false, level, name,
 					  KERNEL_SOCKPTR(slot->data), cap);
 	}
