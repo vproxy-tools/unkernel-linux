@@ -7,7 +7,9 @@
 
 #define pr_fmt(fmt) "bpf_jit: " fmt
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 #include <linux/arm-smccc.h>
+#endif
 #include <linux/bitfield.h>
 #include <linux/bpf.h>
 #include <linux/cfi.h>
@@ -16,6 +18,7 @@
 #include <linux/printk.h>
 #include <linux/slab.h>
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 #include <asm/asm-extable.h>
 #include <asm/byteorder.h>
 #include <asm/cpufeature.h>
@@ -23,6 +26,9 @@
 #include <asm/insn.h>
 #include <asm/text-patching.h>
 #include <asm/set_memory.h>
+#else
+#include <asm/extable.h>
+#endif
 
 #include "bpf_jit.h"
 
@@ -201,7 +207,8 @@ static inline void emit_addr_mov_i64(const int reg, const u64 val,
 	int shift = 0;
 
 	emit(A64_MOVN(1, reg, ~tmp & 0xffff, shift), ctx);
-	while (shift < 32) {
+	/* Native function pointers also need bits 63:48. */
+	while (shift < (IS_ENABLED(CONFIG_KW_BPF_JIT_ARM64) ? 48 : 32)) {
 		tmp >>= 16;
 		shift += 16;
 		emit(A64_MOVK(1, reg, tmp & 0xffff, shift), ctx);
@@ -270,6 +277,7 @@ static void jit_fill_hole(void *area, unsigned int size)
 		*ptr++ = cpu_to_le32(AARCH64_BREAK_FAULT);
 }
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 int bpf_arch_text_invalidate(void *dst, size_t len)
 {
 	if (!aarch64_insn_set(dst, AARCH64_BREAK_FAULT, len))
@@ -277,6 +285,7 @@ int bpf_arch_text_invalidate(void *dst, size_t len)
 
 	return 0;
 }
+#endif
 
 static inline int epilogue_offset(const struct jit_ctx *ctx)
 {
@@ -488,6 +497,7 @@ static void pop_callee_regs(struct jit_ctx *ctx)
 	}
 }
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 static void emit_percpu_ptr(const u8 dst_reg, void __percpu *ptr,
 			    struct jit_ctx *ctx)
 {
@@ -500,6 +510,7 @@ static void emit_percpu_ptr(const u8 dst_reg, void __percpu *ptr,
 		emit(A64_MRS_TPIDR_EL1(tmp), ctx);
 	emit(A64_ADD(1, dst_reg, dst_reg, tmp), ctx);
 }
+#endif
 
 #define BTI_INSNS (IS_ENABLED(CONFIG_ARM64_BTI_KERNEL) ? 1 : 0)
 #define PAC_INSNS (IS_ENABLED(CONFIG_ARM64_PTR_AUTH_KERNEL) ? 1 : 0)
@@ -516,8 +527,10 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 	const bool is_main_prog = !bpf_is_subprog(prog);
 	const u8 fp = bpf2a64[BPF_REG_FP];
 	const u8 arena_vm_base = bpf2a64[ARENA_VM_START];
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 	const u8 priv_sp = bpf2a64[PRIVATE_SP];
 	void __percpu *priv_stack_ptr;
+#endif
 	int cur_offset;
 
 	/*
@@ -609,10 +622,14 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 
 	if (ctx->fp_used) {
 		if (ctx->priv_sp_used) {
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 			/* Set up private stack pointer */
 			priv_stack_ptr = prog->aux->priv_stack_ptr + PRIV_STACK_GUARD_SZ;
 			emit_percpu_ptr(priv_sp, priv_stack_ptr, ctx);
 			emit(A64_ADD_I(1, fp, priv_sp, ctx->stack_size), ctx);
+#else
+			return -EOPNOTSUPP;
+#endif
 		} else {
 			/* Set up BPF prog stack base register */
 			emit(A64_MOV(1, fp, A64_SP), ctx);
@@ -954,6 +971,7 @@ static int emit_ll_sc_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 	return 0;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 void dummy_tramp(void);
 
 asm (
@@ -1044,6 +1062,7 @@ static void __maybe_unused build_bhb_mitigation(struct jit_ctx *ctx)
 		}
 	}
 }
+#endif
 
 static void build_epilogue(struct jit_ctx *ctx, bool was_classic)
 {
@@ -1061,8 +1080,10 @@ static void build_epilogue(struct jit_ctx *ctx, bool was_classic)
 
 	emit(A64_POP(A64_ZR, ptr, A64_SP), ctx);
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 	if (was_classic)
 		build_bhb_mitigation(ctx);
+#endif
 
 	/* Restore FP/LR registers */
 	emit(A64_POP(A64_FP, A64_LR, A64_SP), ctx);
@@ -1077,6 +1098,7 @@ static void build_epilogue(struct jit_ctx *ctx, bool was_classic)
 	emit(A64_RET(A64_LR), ctx);
 }
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 /*
  * Metadata encoding for exception handling in JITed code.
  *
@@ -1106,8 +1128,10 @@ static void build_epilogue(struct jit_ctx *ctx, bool was_classic)
 #define BPF_ARENA_ACCESS           BIT(21)
 #define BPF_ARENA_WRITE            BIT(22)
 #define BPF_FIXUP_REG_MASK	GENMASK(31, 27)
+#endif
 #define DONT_CLEAR 5 /* Unused ARM64 register from BPF's POV */
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 bool ex_handler_bpf(const struct exception_table_entry *ex,
 		    struct pt_regs *regs)
 {
@@ -1131,11 +1155,13 @@ bool ex_handler_bpf(const struct exception_table_entry *ex,
 	return true;
 }
 
+#endif
 /* For accesses to BTF pointers, add an entry to the exception table */
 static int add_exception_handler(const struct bpf_insn *insn,
 				 struct jit_ctx *ctx,
 				 int dst_reg)
 {
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 	off_t ins_offset;
 	s16 off = insn->off;
 	bool is_arena, is_write;
@@ -1146,6 +1172,7 @@ static int add_exception_handler(const struct bpf_insn *insn,
 	if (!ctx->image)
 		/* First pass */
 		return 0;
+#endif
 
 	if (BPF_MODE(insn->code) != BPF_PROBE_MEM &&
 	    BPF_MODE(insn->code) != BPF_PROBE_MEMSX &&
@@ -1154,6 +1181,7 @@ static int add_exception_handler(const struct bpf_insn *insn,
 	    BPF_MODE(insn->code) != BPF_PROBE_ATOMIC)
 		return 0;
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 	is_arena = (BPF_MODE(insn->code) == BPF_PROBE_MEM32) ||
 		   (BPF_MODE(insn->code) == BPF_PROBE_MEM32SX) ||
 		   (BPF_MODE(insn->code) == BPF_PROBE_ATOMIC);
@@ -1220,6 +1248,9 @@ static int add_exception_handler(const struct bpf_insn *insn,
 
 	ctx->exentry_idx++;
 	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
 }
 
 static const u8 stack_arg_reg[] = { A64_R(5), A64_R(6), A64_R(7) };
@@ -1356,6 +1387,7 @@ static int build_insn(const struct bpf_verifier_env *env, const struct bpf_insn 
 			}
 			break;
 		} else if (insn_is_mov_percpu_addr(insn)) {
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 			if (dst != src)
 				emit(A64_MOV(1, dst, src), ctx);
 			if (cpus_have_cap(ARM64_HAS_VIRT_HOST_EXTN))
@@ -1364,6 +1396,9 @@ static int build_insn(const struct bpf_verifier_env *env, const struct bpf_insn 
 				emit(A64_MRS_TPIDR_EL1(tmp), ctx);
 			emit(A64_ADD(1, dst, dst, tmp), ctx);
 			break;
+#else
+			return -EOPNOTSUPP;
+#endif
 		}
 		switch (insn->off) {
 		case 0:
@@ -1690,6 +1725,7 @@ emit_cond_jmp:
 		const u8 r0 = bpf2a64[BPF_REG_0];
 		bool func_addr_fixed;
 		u64 func_addr;
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 		u32 cpu_offset;
 
 		/* Implement helper call to bpf_get_smp_processor_id() inline */
@@ -1712,6 +1748,7 @@ emit_cond_jmp:
 			emit(A64_MRS_SP_EL0(r0), ctx);
 			break;
 		}
+#endif
 
 		ret = bpf_jit_get_func_addr(ctx->prog, insn, extra_pass,
 					    &func_addr, &func_addr_fixed);
@@ -2098,6 +2135,13 @@ static int validate_code(struct jit_ctx *ctx)
 	for (i = 0; i < ctx->idx; i++) {
 		u32 a64_insn = le32_to_cpu(ctx->image[i]);
 
+#ifdef CONFIG_KW_BPF_JIT_ARM64
+		/* Native code runs at EL0. Reject kernel register and firmware accesses. */
+		if (aarch64_insn_is_mrs(a64_insn) || aarch64_insn_is_msr_reg(a64_insn) ||
+		    aarch64_insn_is_msr_imm(a64_insn) || aarch64_insn_is_smc(a64_insn) ||
+		    aarch64_insn_is_hvc(a64_insn))
+			return -EOPNOTSUPP;
+#endif
 		if (a64_insn == AARCH64_BREAK_FAULT)
 			return -1;
 	}
@@ -2174,6 +2218,13 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 
 	if (!prog->jit_requested)
 		return prog;
+#ifdef CONFIG_KW_BPF_JIT_ARM64
+	if (prog->aux->num_exentries || prog->aux->exception_boundary ||
+	    prog->aux->exception_cb || prog->aux->arena ||
+	    prog->aux->jits_use_priv_stack || prog->aux->priv_stack_ptr ||
+	    (was_classic && !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN)))
+		return prog;
+#endif
 
 	jit_data = prog->aux->jit_data;
 	if (!jit_data) {
@@ -2242,7 +2293,9 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 
 	ctx.epilogue_offset = ctx.idx;
 	build_epilogue(&ctx, was_classic);
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 	build_plt(&ctx);
+#endif
 
 	extable_align = __alignof__(struct exception_table_entry);
 	extable_size = prog->aux->num_exentries *
@@ -2299,7 +2352,9 @@ skip_init_ctx:
 		goto out_free_hdr;
 
 	build_epilogue(&ctx, was_classic);
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 	build_plt(&ctx);
+#endif
 
 	/* Extra pass to validate JITed code. */
 	if (validate_ctx(&ctx))
@@ -2380,6 +2435,7 @@ out_free_hdr:
 	goto out_off;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 bool bpf_jit_supports_private_stack(void)
 {
 	return true;
@@ -2389,12 +2445,14 @@ bool bpf_jit_supports_kfunc_call(void)
 {
 	return true;
 }
+#endif
 
 bool bpf_jit_supports_stack_args(void)
 {
 	return true;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 bool bpf_jit_supports_arena_args(void)
 {
 	return true;
@@ -2411,6 +2469,7 @@ u64 bpf_jit_alloc_exec_limit(void)
 {
 	return VMALLOC_END - VMALLOC_START;
 }
+#endif
 
 /* Indicate the JIT backend supports mixing bpf2bpf and tailcalls. */
 bool bpf_jit_supports_subprog_tailcalls(void)
@@ -2418,6 +2477,7 @@ bool bpf_jit_supports_subprog_tailcalls(void)
 	return true;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 static void invoke_bpf_prog(struct jit_ctx *ctx, struct bpf_tramp_image *im,
 			    struct bpf_tramp_node *node, int bargs_off,
 			    int retval_off, int run_ctx_off, bool save_ret)
@@ -3345,12 +3405,14 @@ bool bpf_jit_bypass_spec_v4(void)
 	 */
 	return true;
 }
+#endif
 
 bool bpf_jit_supports_timed_may_goto(void)
 {
 	return true;
 }
 
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 bool bpf_jit_inlines_helper_call(s32 imm)
 {
 	switch (imm) {
@@ -3362,6 +3424,7 @@ bool bpf_jit_inlines_helper_call(s32 imm)
 		return false;
 	}
 }
+#endif
 
 void bpf_jit_free(struct bpf_prog *prog)
 {
@@ -3377,7 +3440,13 @@ void bpf_jit_free(struct bpf_prog *prog)
 		 * before freeing it.
 		 */
 		if (jit_data) {
+#ifndef CONFIG_KW_BPF_JIT_ARM64
 			bpf_jit_binary_pack_finalize(jit_data->ro_header, jit_data->header);
+#else
+			jit_data->ro_header->size = jit_data->header->size;
+			kvfree(jit_data->header);
+			kvfree(jit_data->ctx.offset);
+#endif
 			kfree(jit_data);
 		}
 		prog->bpf_func = (void *)prog->bpf_func - cfi_get_offset();

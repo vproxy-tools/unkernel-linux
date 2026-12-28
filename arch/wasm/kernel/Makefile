@@ -10,6 +10,11 @@ CFLAGS_bpf_memory.o += -I$(KW_INCLUDE)
 ifeq ($(CONFIG_KW_BPF_JIT_X86),y)
 obj-$(CONFIG_BPF_JIT) += bpf_jit_x86.o bpf_timed_x86.o
 endif
+ifeq ($(CONFIG_KW_BPF_JIT_ARM64),y)
+obj-$(CONFIG_BPF_JIT) += bpf_jit_arm64.o bpf_insn_arm64.o bpf_timed_arm64.o
+CFLAGS_bpf_jit_arm64.o += -I$(src)/bpf_arm64
+CFLAGS_bpf_insn_arm64.o += -I$(src)/bpf_arm64
+endif
 obj-$(CONFIG_BPF_SYSCALL) += bpf_code_test.o
 CFLAGS_native.o += -I$(KW_INCLUDE)
 CFLAGS_native_user.o += -I$(KW_INCLUDE)

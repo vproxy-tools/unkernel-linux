@@ -55,6 +55,10 @@ config MMU
 	def_bool y
 
 # Select the actual compiler target, independent of the guest ABI.
+config KW_BPF_JIT_ARM64
+	def_bool "$(KW_NATIVE)" = "aarch64"
+	select HAVE_EBPF_JIT
+
 config KW_BPF_JIT_X86
 	def_bool "$(KW_NATIVE)" = "x86_64"
 	select HAVE_EBPF_JIT

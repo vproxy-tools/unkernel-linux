@@ -58,7 +58,7 @@ config BPF_JIT
 	bool "Enable BPF Just In Time compiler"
 	depends on BPF
 	depends on HAVE_CBPF_JIT || HAVE_EBPF_JIT
-	default y if KW_BPF_JIT_X86
+	default y if KW_BPF_JIT_X86 || KW_BPF_JIT_ARM64
 	select EXECMEM if !KW_NATIVE
 	help
 	  BPF programs are normally handled by a BPF interpreter. This option
