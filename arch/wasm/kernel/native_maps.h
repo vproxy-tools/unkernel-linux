@@ -2,6 +2,9 @@
 /* Copyright (C) 2026 unkernel contributors */
 #ifndef WASM_NATIVE_MAPS_H
 #define WASM_NATIVE_MAPS_H
+#ifdef CONFIG_BPF_SYSCALL
+#include <asm/native_bpf.h>
+#endif
 
 /*
  * The host VMA carries a VM-wide token, never a guest fd. Threads share
@@ -14,6 +17,7 @@ struct native_mapping {
 	struct file *file;
 	unsigned long token;
 	loff_t start;
+	bool ring_writer;
 };
 
 /* Separate from the fd mutex: an access during a host continuation can
@@ -31,6 +35,18 @@ static int native_maps_show(struct seq_file *seq, void *unused)
 	return 0;
 }
 
+static void native_map_put_file(struct native_mapping *map)
+{
+#ifdef CONFIG_BPF_SYSCALL
+	if (map->ring_writer) {
+		struct bpf_map *bpf = map->file->private_data;
+
+		atomic64_dec(&bpf->writecnt);
+	}
+#endif
+	fput(map->file);
+}
+
 static void native_drop_map(unsigned long token)
 {
 	struct native_mapping *map;
@@ -42,7 +58,7 @@ static void native_drop_map(unsigned long token)
 		list_del(&map->link);
 		native_map_count--;
 	}
-	fput(map->file);
+	native_map_put_file(map);
 	kfree(map);
 }
 
@@ -63,12 +79,13 @@ static void native_maps_exit(struct native_family *family)
 	}
 	list_for_each_entry_safe(map, next, &dead, link) {
 		list_del(&map->link);
-		fput(map->file);
+		native_map_put_file(map);
 		kfree(map);
 	}
 }
 
-static long native_register_map(struct native_family *family, struct file *file, loff_t start)
+static long native_register_map(struct native_family *family, struct file *file,
+				loff_t start, bool ring_writer)
 {
 	struct native_mapping *map;
 	long ret;
@@ -89,10 +106,53 @@ static long native_register_map(struct native_family *family, struct file *file,
 	map->owner = family;
 	map->file = get_file(file);
 	map->start = start;
+	map->ring_writer = ring_writer;
 	list_add(&map->link, &family->maps);
 	native_map_count++;
 	return map->token;
 }
+
+#ifdef CONFIG_BPF_SYSCALL
+static long native_mmap_ring(struct native_task *n, struct ukn_request *req,
+			     struct ukn_response *resp, struct file *file,
+			     unsigned long len, unsigned long prot, u64 offset)
+{
+	struct bpf_map *map = file->private_data;
+	void *base = uk_native_ring_base(map);
+	bool writer = prot & PROT_WRITE;
+	struct uk_native_mmap_arg arg = {
+		.task = n->task, .id = req->id, .slot = n->slot, .generation = n->generation,
+		.flags = UKN_MMAP_F_RING | UKN_MMAP_F_NOEXEC |
+			 (writer ? UKN_MMAP_F_SHARED_WRITE : 0),
+		.ring_size = map->max_entries,
+	};
+	unsigned long area;
+	long token, err;
+
+	if (!base)
+		return -ENODEV;
+	/* Apply the same mmap permissions, freeze and offset checks as
+	 * emulated tasks. Transfer the writer reference before unmapping.
+	 */
+	area = vm_mmap(file, 0, len, prot, MAP_SHARED, offset);
+	if (IS_ERR_VALUE(area))
+		return area;
+	token = native_register_map(n->runtime->family, file, offset, writer);
+	if (token > 0 && writer)
+		atomic64_inc(&map->writecnt);
+	vm_munmap(area, len);
+	if (token < 0)
+		return token;
+	arg.token = uk_ptr_to_gpa(base, 2 * PAGE_SIZE + map->max_entries);
+	err = uk_native_stage_mmap(&arg);
+	if (err) {
+		native_drop_map(token);
+		return err;
+	}
+	resp->arg = UKN_MMAP_F_NOEXEC;
+	return token;
+}
+#endif
 
 static long native_mmap(struct native_task *n, struct ukn_request *req,
 			 struct ukn_response *resp, struct ukn_slot *slot)
@@ -136,6 +196,13 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	file = fd_file(ref);
 	if (!(file->f_mode & FMODE_READ))
 		return -EACCES;
+#ifdef CONFIG_BPF_SYSCALL
+	if (file->f_op == &bpf_map_fops) {
+		if ((flags & MAP_TYPE) != MAP_SHARED)
+			return -EINVAL;
+		return native_mmap_ring(n, req, resp, file, len, prot, offset);
+	}
+#endif
 	if (!S_ISREG(file_inode(file)->i_mode) || !can_mmap_file(file) ||
 	    !(file->f_mode & FMODE_CAN_READ) || !file->f_op->read_iter || file->f_op->read)
 		return -ENODEV;
@@ -173,7 +240,7 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
 	/* Only a staged host file supplies a coherent shared mapping. */
 	if ((flags & MAP_TYPE) == MAP_SHARED)
 		return -ENODEV;
-	ret = native_register_map(n->runtime->family, file, offset);
+	ret = native_register_map(n->runtime->family, file, offset, false);
 	if (ret > 0)
 		resp->arg = noexec ? UKN_MMAP_F_NOEXEC : 0;
 	return ret;

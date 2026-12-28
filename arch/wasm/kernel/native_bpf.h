@@ -80,6 +80,7 @@ static long native_bpf_execute(struct native_task *n, struct ukn_request *req,
 		if (attr.excl_prog_hash || attr.excl_prog_hash_size)
 			return -EOPNOTSUPP;
 		fallthrough;
+	case BPF_MAP_GET_FD_BY_ID:
 	case BPF_MAP_FREEZE:
 	case BPF_PROG_ATTACH:
 	case BPF_PROG_DETACH:

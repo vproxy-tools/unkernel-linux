@@ -4964,7 +4964,7 @@ static int bpf_prog_get_fd_by_id(const union bpf_attr *attr)
 
 #define BPF_MAP_GET_FD_BY_ID_LAST_FIELD open_flags
 
-static int bpf_map_get_fd_by_id(const union bpf_attr *attr)
+static int bpf_map_get_fd_by_id(const union bpf_attr *attr, struct file **out)
 {
 	struct bpf_map *map;
 	u32 id = attr->map_id;
@@ -4993,7 +4993,7 @@ static int bpf_map_get_fd_by_id(const union bpf_attr *attr)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
-	fd = bpf_map_new_fd(map, f_flags);
+	fd = __bpf_map_new_fd(map, f_flags, out);
 	if (fd < 0)
 		bpf_map_put_with_uref(map);
 
@@ -6450,7 +6450,7 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size,
 		err = bpf_prog_get_fd_by_id(&attr);
 		break;
 	case BPF_MAP_GET_FD_BY_ID:
-		err = bpf_map_get_fd_by_id(&attr);
+		err = bpf_map_get_fd_by_id(&attr, out);
 		break;
 	case BPF_OBJ_GET_INFO_BY_FD:
 		err = bpf_obj_get_info_by_fd(&attr, uattr.user);
