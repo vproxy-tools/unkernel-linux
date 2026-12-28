@@ -60,7 +60,112 @@ static unsigned int mtu;
 module_param(mtu, uint, 0444);
 MODULE_PARM_DESC(mtu, "initial MTU (0 = host default, else 1500)");
 
+#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_BPF_SYSCALL)
+#define KWNET_XDP
+#include <linux/ethtool.h>
+#include <linux/filter.h>
+#include <linux/if_vlan.h>
+#include <net/xdp.h>
+#include <trace/events/xdp.h>
+
+#define KWNET_MAX_MTU (65535 - VLAN_ETH_HLEN)
+#define KWNET_HEAD (XDP_PACKET_HEADROOM + NET_IP_ALIGN)
+#define KWNET_CAP (SKB_WITH_OVERHEAD(PAGE_SIZE) - KWNET_HEAD)
+#define KWNET_MTU (KWNET_CAP - ETH_HLEN - VLAN_HLEN)
+#define KWNET_XMIT_DEPTH 64
+
+enum kwnet_stat {
+	KW_rx_dequeued,
+	KW_rx_short,
+	KW_rx_long,
+	KW_rx_nomem,
+	KW_rx_mismatch,
+	KW_rx_error,
+	KW_rx_skb,
+	KW_xdp_run,
+	KW_xdp_pass,
+	KW_xdp_drop,
+	KW_xdp_aborted,
+	KW_xdp_invalid,
+	KW_xdp_tx,
+	KW_xdp_tx_error,
+	KW_xdp_redirect,
+	KW_xdp_redirect_error,
+	KW_xdp_flush,
+	KW_xdp_pass_error,
+	KW_xmit_accepted,
+	KW_xmit_sent,
+	KW_xmit_error,
+	KW_xmit_full,
+	KW_xmit_remote,
+	KW_xmit_cancelled,
+	KW_rx_budget_full,
+	KW_COUNT
+};
+
+static const char kwnet_names[KW_COUNT][ETH_GSTRING_LEN] = {
+	[KW_rx_dequeued] = "rx_dequeued",
+	[KW_rx_short] = "rx_short",
+	[KW_rx_long] = "rx_long",
+	[KW_rx_nomem] = "rx_nomem",
+	[KW_rx_mismatch] = "rx_mismatch",
+	[KW_rx_error] = "rx_error",
+	[KW_rx_skb] = "rx_skb",
+	[KW_xdp_run] = "xdp_run",
+	[KW_xdp_pass] = "xdp_pass",
+	[KW_xdp_drop] = "xdp_drop",
+	[KW_xdp_aborted] = "xdp_aborted",
+	[KW_xdp_invalid] = "xdp_invalid",
+	[KW_xdp_tx] = "xdp_tx",
+	[KW_xdp_tx_error] = "xdp_tx_error",
+	[KW_xdp_redirect] = "xdp_redirect",
+	[KW_xdp_redirect_error] = "xdp_redirect_error",
+	[KW_xdp_flush] = "xdp_flush",
+	[KW_xdp_pass_error] = "xdp_pass_error",
+	[KW_xmit_accepted] = "xmit_accepted",
+	[KW_xmit_sent] = "xmit_sent",
+	[KW_xmit_error] = "xmit_error",
+	[KW_xmit_full] = "xmit_full",
+	[KW_xmit_remote] = "xmit_remote",
+	[KW_xmit_cancelled] = "xmit_cancelled",
+	[KW_rx_budget_full] = "rx_budget_full",
+};
+
+static bool xdp_test;
+module_param(xdp_test, bool, 0);
+MODULE_PARM_DESC(xdp_test, "exercise NAPI and frame ownership on an isolated test device");
+
+struct kwnet_xdp {
+	struct xdp_rxq_info rxq;
+	struct bpf_prog __rcu *prog;
+	atomic64_t stats[KW_COUNT];
+	spinlock_t lock; /* active and the bounded TX queue */
+	struct work_struct rx_work;
+	bool fail_next;
+	bool active;
+	unsigned int head, tail;
+	struct xdp_frame *frames[KWNET_XMIT_DEPTH];
+	struct work_struct work;
+};
+
+#define KW_INC(p, name) atomic64_inc(&(p)->xdp.stats[KW_##name])
+
+static int kwnet_count(struct net_device *dev, int set)
+{
+	return set == ETH_SS_STATS ? KW_COUNT : -EOPNOTSUPP;
+}
+
+static void kwnet_strings(struct net_device *dev, u32 set, u8 *data)
+{
+	if (set == ETH_SS_STATS)
+		memcpy(data, kwnet_names, sizeof(kwnet_names));
+}
+#endif
+
 struct kwnet {
+#ifdef KWNET_XDP
+	struct kwnet_xdp xdp;
+#endif
 	struct net_device *dev;
 	struct napi_struct napi;
 	u8 *bounce;			/* TX linearisation buffer (CPU 0) */
@@ -70,6 +175,112 @@ struct kwnet {
 #endif
 };
 
+#ifdef KWNET_XDP
+#include "kwnet_xdp.h"
+
+static int kwnet_poll(struct napi_struct *napi, int budget)
+{
+	struct kwnet *priv = container_of(napi, struct kwnet, napi);
+	struct net_device *dev = priv->dev;
+	int done = 0;
+	bool flush = false;
+
+	if (!budget)
+		return 0;
+#ifdef CONFIG_SMP
+	if (unlikely(smp_processor_id())) {
+		queue_work_on(0, system_highpri_wq, &priv->xdp.rx_work);
+		return 0;
+	}
+
+#endif
+
+	while (done < budget) {
+		long len = wasm_driver_net_rx_len();
+		struct sk_buff *skb;
+		struct bpf_prog *prog;
+
+		if (len <= 0) {
+			if (len < 0)
+				KW_INC(priv, rx_error);
+			break;
+		}
+		done++;
+		KW_INC(priv, rx_dequeued);
+		if (len < ETH_HLEN || len > KWNET_MAX_FRAME) {
+			if (len < ETH_HLEN)
+				KW_INC(priv, rx_short);
+			else
+				KW_INC(priv, rx_long);
+			goto discard;
+		}
+		prog = rcu_dereference_bh(priv->xdp.prog);
+		if (prog) {
+			kwnet_run_xdp(priv, prog, len, &flush);
+			continue;
+		}
+		if (unlikely(priv->xdp.fail_next)) {
+			priv->xdp.fail_next = false;
+			skb = NULL;
+		} else {
+			skb = napi_alloc_skb(napi, len);
+		}
+		if (!skb) {
+			KW_INC(priv, rx_nomem);
+			goto discard;
+		}
+		KW_INC(priv, rx_skb);
+		if (wasm_driver_net_recv(skb_put(skb, len), len) != len) {
+			KW_INC(priv, rx_mismatch);
+			kfree_skb(skb);
+			dev->stats.rx_dropped++;
+			continue;
+		}
+		skb->protocol = eth_type_trans(skb, dev);
+		if (dev->features & NETIF_F_RXCSUM)
+			skb->ip_summed = CHECKSUM_UNNECESSARY;
+		dev->stats.rx_packets++;
+		dev->stats.rx_bytes += len;
+		napi_gro_receive(napi, skb);
+		continue;
+discard:
+		wasm_driver_net_recv(NULL, 0);
+		dev->stats.rx_dropped++;
+	}
+	if (flush) {
+		xdp_do_flush();
+		KW_INC(priv, xdp_flush);
+	}
+	if (done == budget)
+		KW_INC(priv, rx_budget_full);
+	if (done < budget && napi_complete_done(napi, done) &&
+	    wasm_driver_net_rx_len() > 0)
+		napi_schedule(napi);
+	return done;
+}
+
+#ifdef CONFIG_SMP
+/* Threaded NAPI may run on a different vCPU. Keep NAPI ownership until
+ * CPU 0 drains the batch and completes it. Busy polling is disabled.
+ */
+static void kwnet_rx_work(struct work_struct *work)
+{
+	struct kwnet_xdp *x = container_of(work, struct kwnet_xdp, rx_work);
+	struct kwnet *priv = container_of(x, struct kwnet, xdp);
+	struct bpf_net_context ctx, *saved;
+	int done;
+
+	do {
+		local_bh_disable();
+		saved = bpf_net_ctx_set(&ctx);
+		done = kwnet_poll(&priv->napi, NAPI_POLL_WEIGHT);
+		bpf_net_ctx_clear(saved);
+		local_bh_enable();
+		cond_resched();
+	} while (done == NAPI_POLL_WEIGHT);
+}
+#endif
+#else
 static int kwnet_poll(struct napi_struct *napi, int budget)
 {
 	struct kwnet *priv = container_of(napi, struct kwnet, napi);
@@ -103,6 +314,7 @@ static int kwnet_poll(struct napi_struct *napi, int budget)
 		napi_schedule(napi);
 	return done;
 }
+#endif
 
 static irqreturn_t kwnet_irq(int irq, void *dev_id)
 {
@@ -166,6 +378,21 @@ static int kwnet_open(struct net_device *dev)
 {
 	struct kwnet *priv = netdev_priv(dev);
 
+#ifdef KWNET_XDP
+	int err = kwnet_xdp_open(priv);
+
+	if (err)
+		return err;
+	if (unlikely(xdp_test)) {
+		xdp_test = false;
+		err = kwnet_poll(&priv->napi, 0) ?: kwnet_test_batch(priv);
+		if (err) {
+			kwnet_xdp_stop(priv);
+			return err;
+		}
+		priv->xdp.fail_next = true;
+	}
+#endif
 	napi_enable(&priv->napi);
 	netif_carrier_on(dev);
 	netif_start_queue(dev);
@@ -183,12 +410,19 @@ static int kwnet_stop(struct net_device *dev)
 {
 	struct kwnet *priv = netdev_priv(dev);
 
+#ifdef KWNET_XDP
+	scoped_guard(spinlock_bh, &priv->xdp.lock)
+		priv->xdp.active = false;
+#endif
 	netif_stop_queue(dev);
 	netif_carrier_off(dev);
 	napi_disable(&priv->napi);
 #ifdef CONFIG_SMP
 	cancel_work_sync(&priv->tx_work);
 	skb_queue_purge(&priv->txq);
+#endif
+#ifdef KWNET_XDP
+	kwnet_xdp_stop(priv);
 #endif
 	return 0;
 }
@@ -202,6 +436,10 @@ static netdev_features_t kwnet_fix_features(struct net_device *dev,
 }
 
 static const struct net_device_ops kwnet_ops = {
+#ifdef KWNET_XDP
+	.ndo_bpf		= kwnet_bpf,
+	.ndo_xdp_xmit		= kwnet_xdp_xmit,
+#endif
 	.ndo_open		= kwnet_open,
 	.ndo_stop		= kwnet_stop,
 	.ndo_start_xmit		= kwnet_xmit,
@@ -256,6 +494,13 @@ static int __init kwnet_init(void)
 	dev->hw_features = hw_features;
 	dev->features = features;
 	dev->max_mtu = 65535 - ETH_HLEN - 4;
+#ifdef KWNET_XDP
+	spin_lock_init(&priv->xdp.lock);
+	INIT_WORK(&priv->xdp.work, kwnet_xdp_work);
+	dev->ethtool_ops = &kwnet_ethtool_ops;
+	dev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
+			    NETDEV_XDP_ACT_NDO_XMIT;
+#endif
 	init_mtu = mtu ? mtu : (unsigned int)(init & KWNET_INIT_MTU_MASK);
 	if (!init_mtu)
 		init_mtu = ETH_DATA_LEN;
@@ -264,6 +509,10 @@ static int __init kwnet_init(void)
 		eth_hw_addr_set(dev, mac);
 	else
 		eth_hw_addr_random(dev);
+#if defined(KWNET_XDP) && defined(CONFIG_SMP)
+	INIT_WORK(&priv->xdp.rx_work, kwnet_rx_work);
+	set_bit(NAPI_STATE_NO_BUSY_POLL, &priv->napi.state);
+#endif
 	netif_napi_add(dev, &priv->napi, kwnet_poll);
 #ifdef CONFIG_SMP
 	skb_queue_head_init(&priv->txq);
