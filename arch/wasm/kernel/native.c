@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Copyright (C) 2026 unkernel contributors */
 #include <linux/init.h>
+#include <linux/sched/isolation.h>
 #include <linux/types.h>
 #include <linux/initrd.h>
 #include <linux/memblock.h>
@@ -73,6 +74,30 @@ static u64 uk_host_vcpus[NR_CPUS];
 extern void kw_secondary_entry(struct task_struct *idle);
 #endif
 static struct uk_boot_info boot;
+
+#ifdef CONFIG_KW_DPDK
+static int __init uk_check_dpdk_cpus(void)
+{
+	unsigned int cpu;
+
+	if (!boot.dpdk_workers)
+		return 0;
+	if ((boot.dpdk_workers & 1) || !boot.dpdk_ports ||
+	    fls64(boot.dpdk_workers) > boot.nr_cpus)
+		panic("invalid DPDK boot topology");
+	for (cpu = 0; cpu < boot.nr_cpus; cpu++) {
+		bool worker = boot.dpdk_workers & BIT_ULL(cpu);
+
+		if (!cpu_online(cpu) ||
+		    worker == housekeeping_test_cpu(cpu, HK_TYPE_DOMAIN))
+			panic("DPDK CPU %u online/isolation mismatch", cpu);
+	}
+	pr_info("DPDK isolated workers=%#llx ports=%u\n",
+		boot.dpdk_workers, boot.dpdk_ports);
+	return 0;
+}
+late_initcall(uk_check_dpdk_cpus);
+#endif
 static unsigned long peak;
 static u8 uk_host_stage[4096] __aligned(64);
 
@@ -125,6 +150,34 @@ static s64 host3(u32 kind, u64 a0, u64 a1, u64 a2)
 
 	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), &req);
 }
+
+#ifdef CONFIG_KW_DPDK
+u64 uk_dpdk_workers(void)
+{
+	return boot.dpdk_workers;
+}
+
+u64 __init uk_dpdk_rx_workers(unsigned int port)
+{
+	return boot.dpdk_rx_workers[port];
+}
+
+u64 __init uk_dpdk_tx_workers(unsigned int port)
+{
+	return boot.dpdk_tx_workers[port];
+}
+
+u32 uk_dpdk_ports(void)
+{
+	return boot.dpdk_ports;
+}
+
+s64 uk_dpdk_request(u32 op, u32 port, u32 generation, struct uk_dpdk_batch *batch)
+{
+	return host3(UK_YIELD_DPDK, op, port,
+		     batch ? uk_ptr_to_gpa(batch, sizeof(*batch)) : generation);
+}
+#endif
 
 s64 uk_native_host(u32 kind, u64 gpa, u64 len, u32 policy)
 {
@@ -386,6 +439,13 @@ void __init __noreturn uk_start(const struct uk_boot_info *info)
 #ifdef CONFIG_SMP
 void uk_futex_wait(u32 *word, u32 expected, s64 timeout_ns)
 {
+#ifdef CONFIG_KW_DPDK
+	if (kw_irq_polling()) {
+		kw_irq_poll_leave();
+		if (READ_ONCE(*word) != expected)
+			return;
+	}
+#endif
 	host3(UK_YIELD_FUTEX_WAIT, uk_ptr_to_gpa(word, sizeof(*word)),
 	      (u64)expected, (u64)timeout_ns);
 }

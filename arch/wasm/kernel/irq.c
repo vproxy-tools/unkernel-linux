@@ -17,6 +17,11 @@
 #include <linux/sched.h>
 #include <linux/atomic.h>
 #include <linux/export.h>
+#ifdef CONFIG_KW_DPDK
+#include <linux/moduleparam.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#endif
 #include <asm/irq.h>
 #include <asm/irq_regs.h>
 #include <asm/kwprof.h>
@@ -49,8 +54,13 @@ EXPORT_SYMBOL(uk_cpu_irqs);
 #endif
 
 /* The other CPUs' words (index 0 is unused: CPU 0's is wasm_host_irqs). */
-static struct {
+static struct kw_irq_word {
 	u32 pending;
+#ifdef CONFIG_KW_DPDK
+	bool polling;
+	atomic64_t first_ipi;
+	u64 max_ipi_ns;
+#endif
 } __aligned(KW_IRQ_WORD_ALIGN) kw_irq_words[NR_CPUS];
 
 u32 *kw_irq_word_of(int cpu)
@@ -58,10 +68,100 @@ u32 *kw_irq_word_of(int cpu)
 	return cpu ? &kw_irq_words[cpu].pending : &wasm_host_irqs;
 }
 
+#ifdef CONFIG_KW_DPDK
+/* Only the target writes polling. The final check before every blocking
+ * wait pairs with the sender's pending bit followed by a full barrier.
+ * A sender that still sees polling set cannot pass an unseen event
+ * between that check and FUTEX_WAIT's comparison of the same word.
+ */
+static bool kw_dpdk_suppress __read_mostly = true;
+core_param(kw_dpdk_suppress, kw_dpdk_suppress, bool, 0444);
+
+struct kw_ipi_counts {
+	u64 sends, skipped, calls, resched, kicks, stops;
+};
+
+static struct kw_ipi_counts ipi_counts[NR_CPUS][NR_CPUS];
+
+bool kw_irq_polling(void)
+{
+	return READ_ONCE(kw_irq_words[raw_smp_processor_id()].polling);
+}
+
+void kw_irq_poll_enter(void)
+{
+	struct kw_irq_word *w = &kw_irq_words[raw_smp_processor_id()];
+
+	if (!READ_ONCE(w->polling))
+		WRITE_ONCE(w->polling, true);
+}
+
+void kw_irq_poll_leave(void)
+{
+	struct kw_irq_word *w = &kw_irq_words[raw_smp_processor_id()];
+
+	if (READ_ONCE(w->polling)) {
+		WRITE_ONCE(w->polling, false);
+		smp_mb();
+	}
+}
+
+static int kw_ipi_show(struct seq_file *s, void *unused)
+{
+	unsigned int i, j;
+
+	for_each_online_cpu(i) {
+		struct kw_irq_word *w = &kw_irq_words[i];
+
+		seq_printf(s, "cpu=%u polling=%u max_ipi_ns=%llu\n", i,
+			   READ_ONCE(w->polling), READ_ONCE(w->max_ipi_ns));
+		for_each_online_cpu(j) {
+			struct kw_ipi_counts *c = &ipi_counts[i][j];
+
+			seq_printf(s, "src=%u dst=%u sends=%llu skipped=%llu calls=%llu resched=%llu kicks=%llu stops=%llu\n",
+				   i, j, READ_ONCE(c->sends), READ_ONCE(c->skipped),
+				   READ_ONCE(c->calls), READ_ONCE(c->resched),
+				   READ_ONCE(c->kicks), READ_ONCE(c->stops));
+		}
+	}
+	return 0;
+}
+
+static int __init kw_ipi_init(void)
+{
+	if (uk_dpdk_workers())
+		proc_create_single("uk_dpdk_ipi", 0444, NULL, kw_ipi_show);
+	return 0;
+}
+late_initcall(kw_ipi_init);
+#endif
+
 void kw_irq_raise(int cpu, u32 bits)
 {
 	u32 *word = kw_irq_word_of(cpu);
 
+#ifdef CONFIG_KW_DPDK
+	if (uk_dpdk_workers()) {
+		struct kw_ipi_counts *c = &ipi_counts[raw_smp_processor_id()][cpu];
+
+		c->sends++;
+		c->calls += !!(bits & BIT(KW_IPI_CALL_FUNC));
+		c->resched += !!(bits & BIT(KW_IPI_RESCHEDULE));
+		c->kicks += !!(bits & BIT(KW_IPI_KICK));
+		c->stops += !!(bits & BIT(KW_IPI_STOP));
+		atomic64_cmpxchg(&kw_irq_words[cpu].first_ipi, 0,
+				 wasm_cpu_clock_get_monotonic());
+		atomic_or(bits, (atomic_t *)word);
+		smp_mb__after_atomic();
+		if (kw_dpdk_suppress && !(bits & BIT(KW_IPI_STOP)) &&
+		    READ_ONCE(kw_irq_words[cpu].polling)) {
+			c->skipped++;
+			return;
+		}
+		uk_futex_wake(word);
+		return;
+	}
+#endif
 	atomic_or(bits, (atomic_t *)word);
 #ifdef CONFIG_KW_NATIVE
 	uk_futex_wake(word);
@@ -142,6 +242,19 @@ static u32 wasm_pending_irqs(void)
 
 	if (pending)
 		pending = xchg(word, 0);
+#ifdef CONFIG_KW_DPDK
+	if (pending & KW_IPI_MASK && uk_dpdk_workers()) {
+		struct kw_irq_word *w = &kw_irq_words[raw_smp_processor_id()];
+		u64 then = atomic64_xchg(&w->first_ipi, 0);
+
+		if (then) {
+			u64 elapsed = wasm_cpu_clock_get_monotonic() - then;
+
+			if (elapsed > w->max_ipi_ns)
+				WRITE_ONCE(w->max_ipi_ns, elapsed);
+		}
+	}
+#endif
 #elif defined(CONFIG_KW_NATIVE)
 	u32 pending = xchg(&wasm_host_irqs, 0);
 #else

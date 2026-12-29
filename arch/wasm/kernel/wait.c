@@ -123,6 +123,13 @@ static __always_inline bool kw_spun_out(struct kw_spin *s)
 		return false;
 	}
 	limit = (u64)READ_ONCE(kw_spin_us) * NSEC_PER_USEC;
+#ifdef CONFIG_KW_DPDK
+	/* Avoid short sleeps on a dedicated polling CPU. Keep a finite
+	 * fallback for a preempted lock owner, and continue polling timers.
+	 */
+	if (limit && kw_irq_polling())
+		limit = max_t(u64, limit, 250 * NSEC_PER_USEC);
+#endif
 	return limit && now - s->t0 >= limit;
 }
 

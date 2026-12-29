@@ -51,6 +51,11 @@ long long wasm_timer_timeout(void);
 u32 *kw_irq_word_of(int cpu);
 /* Set @bits in @cpu's word and wake it (any context, any CPU). */
 void kw_irq_raise(int cpu, u32 bits);
+#ifdef CONFIG_KW_DPDK
+bool kw_irq_polling(void);
+void kw_irq_poll_enter(void);
+void kw_irq_poll_leave(void);
+#endif
 /* smp.c: run the IPIs in @bits (in interrupt context). */
 void kw_handle_ipis(u32 bits);
 #endif

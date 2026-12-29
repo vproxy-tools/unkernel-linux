@@ -69,6 +69,10 @@ config KW_NATIVE
 	imply PAGE_REPORTING
 	def_bool "$(KW_NATIVE)" = "x86_64" || "$(KW_NATIVE)" = "aarch64"
 
+config KW_DPDK
+	def_bool y
+	depends on KW_NATIVE && SMP && CPU_ISOLATION && CPUSETS && NET
+
 # The emulator consumes the arm64 ABI even on x86-64 hosts. Only a
 # native-only x86-64 build can use x86-64 UAPI types throughout the VFS.
 config KW_X64_ABI

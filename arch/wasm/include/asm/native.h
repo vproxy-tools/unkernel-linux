@@ -12,6 +12,13 @@
 
 #define WASM_IRQ_FILE	16	/* Native host file completions */
 
+struct uk_dpdk_batch;
+u64 uk_dpdk_workers(void);
+u64 uk_dpdk_rx_workers(unsigned int port);
+u64 uk_dpdk_tx_workers(unsigned int port);
+u32 uk_dpdk_ports(void);
+s64 uk_dpdk_request(u32 op, u32 port, u32 generation, struct uk_dpdk_batch *batch);
+
 struct uk_host_file_req;
 struct uk_native_mmap_arg;
 bool uk_host_file_enabled(void);
