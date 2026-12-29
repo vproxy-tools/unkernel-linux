@@ -3,9 +3,6 @@
  */
 #include <crypto/sha2.h>
 #include <linux/bpf.h>
-#ifdef CONFIG_KW_NATIVE
-#include <asm/native_bpf.h>
-#endif
 #include <linux/bpf-cgroup.h>
 #include <linux/bpf_trace.h>
 #include <linux/bpf_lirc.h>
@@ -1191,27 +1188,6 @@ const struct file_operations bpf_map_fops = {
 	.get_unmapped_area = bpf_get_unmapped_area,
 };
 
-/* Native callers defer publication until both kernels reserve the
- * same descriptor. Ordinary callers still use anon_inode_getfd().
- */
-int bpf_anon_fd(const char *name, const struct file_operations *ops,
-		       void *priv, int flags)
-{
-#ifdef CONFIG_KW_NATIVE
-	struct file **out = uk_native_bpf_output();
-
-	if (out) {
-		struct file *file = anon_inode_getfile(name, ops, priv, flags);
-
-		if (IS_ERR(file))
-			return PTR_ERR(file);
-		*out = file;
-		return 0;
-	}
-#endif
-	return anon_inode_getfd(name, ops, priv, flags);
-}
-
 int bpf_map_new_fd(struct bpf_map *map, int flags)
 {
 	int ret;
@@ -1220,7 +1196,7 @@ int bpf_map_new_fd(struct bpf_map *map, int flags)
 	if (ret < 0)
 		return ret;
 
-	return bpf_anon_fd("bpf-map", &bpf_map_fops, map,
+	return anon_inode_getfd("bpf-map", &bpf_map_fops, map,
 				flags | O_CLOEXEC);
 }
 
@@ -2647,7 +2623,7 @@ int bpf_prog_new_fd(struct bpf_prog *prog)
 	if (ret < 0)
 		return ret;
 
-	return bpf_anon_fd("bpf-prog", &bpf_prog_fops, prog,
+	return anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog,
 				O_RDWR | O_CLOEXEC);
 }
 
@@ -3573,21 +3549,10 @@ int bpf_link_prime(struct bpf_link *link, struct bpf_link_primer *primer)
 
 int bpf_link_settle(struct bpf_link_primer *primer)
 {
-#ifdef CONFIG_KW_NATIVE
-	struct file **out = uk_native_bpf_output();
-#endif
-
 	/* make bpf_link fetchable by ID */
 	spin_lock_bh(&link_idr_lock);
 	primer->link->id = primer->id;
 	spin_unlock_bh(&link_idr_lock);
-#ifdef CONFIG_KW_NATIVE
-	if (out) {
-		put_unused_fd(primer->fd);
-		*out = primer->file;
-		return 0;
-	}
-#endif
 	/* make bpf_link fetchable by FD */
 	fd_install(primer->fd, primer->file);
 	/* pass through installed FD */
@@ -3596,7 +3561,7 @@ int bpf_link_settle(struct bpf_link_primer *primer)
 
 int bpf_link_new_fd(struct bpf_link *link)
 {
-	return bpf_anon_fd("bpf-link",
+	return anon_inode_getfd("bpf-link",
 				link->ops->poll ? &bpf_link_fops_poll : &bpf_link_fops,
 				link, O_CLOEXEC);
 }
@@ -6159,7 +6124,7 @@ static int bpf_enable_runtime_stats(void)
 		return -EBUSY;
 	}
 
-	fd = bpf_anon_fd("bpf-stats", &bpf_stats_fops, NULL, O_CLOEXEC);
+	fd = anon_inode_getfd("bpf-stats", &bpf_stats_fops, NULL, O_CLOEXEC);
 	if (fd >= 0)
 		static_key_slow_inc(&bpf_stats_enabled_key.key);
 
@@ -6534,18 +6499,6 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size,
 
 	return err;
 }
-
-#ifdef CONFIG_KW_NATIVE
-int uk_native_bpf(int cmd, union bpf_attr __user *attr, unsigned int size)
-{
-	return __sys_bpf(cmd, USER_BPFPTR(attr), size, USER_BPFPTR(NULL), 0);
-}
-
-u32 uk_native_bpf_value_size(struct bpf_map *map, u64 flags)
-{
-	return bpf_map_value_size(map, flags);
-}
-#endif
 
 SYSCALL_DEFINE5(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size,
 		struct bpf_common_attr __user *, uattr_common, unsigned int, size_common)

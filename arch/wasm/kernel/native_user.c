@@ -15,9 +15,7 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/if.h>
-#include <linux/if_tun.h>
 #include <linux/ethtool.h>
-#include <linux/filter.h>
 #include <linux/blkdev.h>
 #include <linux/inetdevice.h>
 #include <linux/route.h>
@@ -183,7 +181,6 @@ struct native_reexec {
 static int __init native_relay_init(void);
 
 struct native_task {
-	struct file **bpf_output;
 	u32 slot, generation;
 	struct ukn_slot *frame;
 	struct task_struct *owner;
@@ -869,7 +866,6 @@ static const u8 native_class[NATIVE_NR(syscalls)] = {
 	[NATIVE_NR(preadv)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(pwritev)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(memfd_create)] = NATIVE_CAT_CORE,
-	[NATIVE_NR(bpf)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(execveat)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(copy_file_range)] = NATIVE_CAT_CORE,
 	[NATIVE_NR(preadv2)] = NATIVE_CAT_CORE,
@@ -2250,10 +2246,6 @@ static long native_continue_gen_res(struct native_task *n, struct ukn_request *r
 	u32 nr = req->nr;
 	long ret;
 
-	if (action == UKN_INSTALL_FD && nr == NATIVE_NR(bpf)) {
-		resp.len = arg;
-		resp.arg = 0;
-	}
 	if (action == UKN_EXEC_MORE) {
 		resp.result = arg;
 		resp.arg = 0;
@@ -2958,42 +2950,6 @@ static long native_ioctl(struct native_task *n, struct ukn_request *req,
 	BUILD_BUG_ON(sizeof(struct termios2) != 44);
 	BUILD_BUG_ON(sizeof(struct winsize) != 8);
 	switch (cmd) {
-#ifdef CONFIG_TUN
-	case TUNSETIFF:
-	case TUNSETFILTEREBPF:
-	case TUNSETSTEERINGEBPF: {
-		CLASS(fd, ref)(fd);
-		unsigned long area;
-
-		if (fd_empty(ref) || IS_ERR(tun_get_socket(fd_file(ref))))
-			return -ENOTTY;
-		len = cmd == TUNSETIFF ? sizeof(struct ifreq) : sizeof(int);
-		if (req->input_len != len)
-			return -EPROTO;
-		area = vm_mmap(NULL, 0, len, PROT_READ | PROT_WRITE,
-			       MAP_PRIVATE | MAP_ANONYMOUS, 0);
-		if (IS_ERR_VALUE(area))
-			return area;
-		ret = -EFAULT;
-		if (!copy_to_user((void __user *)area, slot->data, len)) {
-			struct file *file = fd_file(ref);
-
-			ret = security_file_ioctl(file, cmd, area);
-			if (!ret)
-				ret = file->f_op->unlocked_ioctl(file, cmd, area);
-		}
-		if (!ret && cmd == TUNSETIFF) {
-			if (copy_from_user(slot->data, (void __user *)area, len)) {
-				ret = -EFAULT;
-			} else {
-				resp->arg = 2;
-				resp->len = len;
-			}
-		}
-		vm_munmap(area, len);
-		return ret;
-	}
-#endif
 	case TCGETS2:
 		len = sizeof(struct termios2);
 		break;
@@ -3571,9 +3527,6 @@ static long native_file_io(struct native_task *n, const struct ukn_request *req,
 #endif
 
 #include "native_relay.h"
-#ifdef CONFIG_BPF_SYSCALL
-#include "native_bpf.h"
-#endif
 
 static long native_call(struct native_task *n, struct ukn_request *req,
 			struct ukn_response *resp, bool *push_meta)
@@ -3746,10 +3699,6 @@ static long native_call(struct native_task *n, struct ukn_request *req,
 		fd_install(pfd, file);
 		return pfd;
 	}
-#ifdef CONFIG_BPF_SYSCALL
-	if (nr == NATIVE_NR(bpf))
-		return native_bpf_call(n, req, resp, slot);
-#endif
 	if (nr == NATIVE_NR(memfd_create)) {
 		unsigned int flags = (unsigned int)READ_ONCE(slot->args[1]);
 		struct file *file;

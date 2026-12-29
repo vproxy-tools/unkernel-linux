@@ -11,15 +11,6 @@
 #include <net/xdp_sock.h>
 #include <net/xsk_buff_pool.h>
 
-/* A native user process can execute on another host CPU even for UP. */
-#ifdef CONFIG_KW_NATIVE
-#define xsk_store_release virt_store_release
-#define xsk_load_acquire virt_load_acquire
-#else
-#define xsk_store_release smp_store_release
-#define xsk_load_acquire smp_load_acquire
-#endif
-
 #include "xsk.h"
 
 struct xdp_ring {
@@ -346,13 +337,13 @@ xskq_cons_read_desc_batch(struct xdp_sock *xs, struct xsk_buff_pool *pool,
 
 static inline void __xskq_cons_release(struct xsk_queue *q)
 {
-	xsk_store_release(&q->ring->consumer, q->cached_cons); /* D, matchees A */
+	smp_store_release(&q->ring->consumer, q->cached_cons); /* D, matchees A */
 }
 
 static inline void __xskq_cons_peek(struct xsk_queue *q)
 {
 	/* Refresh the local pointer */
-	q->cached_prod = xsk_load_acquire(&q->ring->producer);  /* C, matches B */
+	q->cached_prod = smp_load_acquire(&q->ring->producer);  /* C, matches B */
 }
 
 static inline void xskq_cons_get_entries(struct xsk_queue *q)
@@ -509,7 +500,7 @@ static inline int xskq_prod_reserve_desc(struct xsk_queue *q,
 
 static inline void __xskq_prod_submit(struct xsk_queue *q, u32 idx)
 {
-	xsk_store_release(&q->ring->producer, idx); /* B, matches C */
+	smp_store_release(&q->ring->producer, idx); /* B, matches C */
 }
 
 static inline void xskq_prod_submit(struct xsk_queue *q)

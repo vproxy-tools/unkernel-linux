@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/bpf.h>
-#ifdef CONFIG_KW_NATIVE
-#include <asm/native_bpf.h>
-#endif
 #include <linux/btf.h>
 #include <linux/err.h>
 #include <linux/irq_work.h>
@@ -302,19 +299,6 @@ static int ringbuf_map_get_next_key(struct bpf_map *map, void *key,
 {
 	return -ENOTSUPP;
 }
-
-#ifdef CONFIG_KW_NATIVE
-/* Exclude metadata and the kernel-only wrap extension. */
-void *uk_native_ring_base(struct bpf_map *map)
-{
-	struct bpf_ringbuf_map *rb_map = container_of(map, struct bpf_ringbuf_map, map);
-
-	if (!RINGBUF_FLAT || (map->map_type != BPF_MAP_TYPE_RINGBUF &&
-			      map->map_type != BPF_MAP_TYPE_USER_RINGBUF))
-		return NULL;
-	return &rb_map->rb->consumer_pos;
-}
-#endif
 
 static int ringbuf_map_mmap_flat(struct bpf_ringbuf *rb, struct vm_area_struct *vma)
 {

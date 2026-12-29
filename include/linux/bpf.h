@@ -2703,7 +2703,6 @@ bool bpf_jit_bypass_spec_v4(void);
 #ifdef CONFIG_BPF_SYSCALL
 DECLARE_PER_CPU(int, bpf_prog_active);
 extern struct mutex bpf_stats_enabled_mutex;
-int bpf_anon_fd(const char *name, const struct file_operations *ops, void *priv, int flags);
 
 /*
  * Block execution of BPF programs attached to instrumentation (perf,
