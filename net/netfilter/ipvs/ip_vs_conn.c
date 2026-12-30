@@ -47,6 +47,10 @@ static int ip_vs_conn_tab_bits = CONFIG_IP_VS_TAB_BITS;
 module_param_named(conn_tab_bits, ip_vs_conn_tab_bits, int, 0444);
 MODULE_PARM_DESC(conn_tab_bits, "Set connections' hash size");
 
+static bool ip_vs_conn_tab_fixed __ro_after_init = IS_ENABLED(CONFIG_IP_VS_TAB_FIXED);
+module_param_named(conn_tab_fixed, ip_vs_conn_tab_fixed, bool, 0444);
+MODULE_PARM_DESC(conn_tab_fixed, "Keep the connection table at 2^conn_tab_bits buckets");
+
 /* Max table size */
 int ip_vs_conn_tab_size __read_mostly;
 
@@ -885,6 +889,9 @@ static int ip_vs_conn_default_load_factor(struct netns_ipvs *ipvs)
 int ip_vs_conn_desired_size(struct netns_ipvs *ipvs, struct ip_vs_rht *t,
 			    int lfactor)
 {
+	if (ip_vs_conn_tab_fixed)
+		return ip_vs_conn_tab_size;
+
 	return ip_vs_rht_desired_size(ipvs, t, atomic_read(&ipvs->conn_count),
 				      lfactor, IP_VS_CONN_TAB_MIN_BITS,
 				      ip_vs_conn_tab_bits);
@@ -2140,6 +2147,9 @@ int __net_init ip_vs_conn_net_init(struct netns_ipvs *ipvs)
 	for (idx = 0; idx < IP_VS_AF_MAX; idx++)
 		atomic_set(&ipvs->no_cport_conns[idx], 0);
 	INIT_DELAYED_WORK(&ipvs->conn_resize_work, conn_resize_work_handler);
+	/* A conn_lfactor write can request a rehash even at maximum size. */
+	if (ip_vs_conn_tab_fixed)
+		disable_delayed_work(&ipvs->conn_resize_work);
 	RCU_INIT_POINTER(ipvs->conn_tab, NULL);
 	atomic_set(&ipvs->conn_tab_changes, 0);
 	ipvs->sysctl_conn_lfactor = ip_vs_conn_default_load_factor(ipvs);
@@ -2197,6 +2207,10 @@ int __init ip_vs_conn_init(void)
 	max_avail += 1;		/* hash table loaded at 50% */
 	max_avail -= 1;		/* IPVS up to 1/2 of mem */
 	max_avail -= order_base_2(sizeof(struct ip_vs_conn));
+	/* Flat vmalloc cannot assemble the bucket array from separate pages. */
+	if (IS_ENABLED(CONFIG_VMALLOC_FLAT))
+		max = min_t(int, max, MAX_PAGE_ORDER + PAGE_SHIFT -
+			    ilog2(sizeof(struct hlist_bl_head)));
 	max = clamp(max_avail, min, max);
 	ip_vs_conn_tab_bits = clamp(ip_vs_conn_tab_bits, min, max);
 	ip_vs_conn_tab_size = 1 << ip_vs_conn_tab_bits;

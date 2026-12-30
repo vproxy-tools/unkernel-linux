@@ -83,6 +83,15 @@ config	IP_VS_TAB_BITS
 	  or by appending ip_vs.conn_tab_bits=? to the kernel command line if
 	  IP VS was compiled built-in.
 
+config IP_VS_TAB_FIXED
+	bool "Use a fixed IPVS connection hash table by default"
+	help
+	  Allocate the full conn_tab_bits bucket array when the first service
+	  is created in a network namespace. Keep its size independent of load
+	  and conn_lfactor. Connection objects are still allocated on demand.
+	  Override this default with the conn_tab_fixed module parameter.
+	  If unsure, say N to keep automatic resizing.
+
 comment "IPVS transport protocol load balancing support"
 
 config	IP_VS_PROTO_TCP
