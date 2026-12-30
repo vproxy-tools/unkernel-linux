@@ -823,57 +823,14 @@ struct ip_vs_conn {
 	u8			daf;		/* Address family of the dest */
 	__be16                  dport;
 	struct ip_vs_dest       *dest;          /* real server */
-	atomic_t                n_control;      /* Number of controlled ones */
-	volatile __u32          flags;          /* status flags */
-	/* 44/64 */
+	__be16			vport;
+	__u16			protocol;	/* Which protocol (TCP/UDP) */
+	volatile __u32		flags;
 
-	struct ip_vs_conn       *control;       /* Master control connection */
-	const struct ip_vs_pe	*pe;
-	char			*pe_data;
-	__u8			pe_data_len;
-	volatile __u16          state;          /* state info */
-	volatile __u16          old_state;      /* old state, to be used for
-						 * state transition triggered
-						 * synchronization
-						 */
-#ifdef CONFIG_IP_VS_FULLNAT
-	__be16			lport;
-#endif
-	/* 64/96 */
-
+	/* Keep addresses and forwarding pointers together. */
 	union nf_inet_addr      caddr;          /* client address */
 	union nf_inet_addr      vaddr;          /* virtual address */
-	/* 96/128 */
-
 	union nf_inet_addr      daddr;          /* destination address */
-	__u32			fwmark;		/* Fire wall mark from skb */
-	__be16                  vport;
-	__u16                   protocol;       /* Which protocol (TCP/UDP) */
-
-	/* Note: we can group the following members into a structure,
-	 * in order to save more space, and the following members are
-	 * only used in VS/NAT anyway
-	 */
-	struct ip_vs_app        *app;           /* bound ip_vs_app object */
-	void                    *app_data;      /* Application private data */
-	/* 128/168 */
-	struct_group(sync_conn_opt,
-		struct ip_vs_seq  in_seq;       /* incoming seq. struct */
-		struct ip_vs_seq  out_seq;      /* outgoing seq. struct */
-	);
-	/* 152/192 */
-
-	struct timer_list	timer;		/* Expiration timer */
-	volatile unsigned long	timeout;	/* timeout */
-	spinlock_t              lock;           /* lock for state transition */
-	refcount_t		refcnt;		/* reference count */
-	atomic_t                in_pkts;        /* incoming packet counter */
-#ifdef CONFIG_IP_VS_FULLNAT
-	__be32			laddr;
-#endif
-
-	/* 188/256 */
-	unsigned long		sync_endtime;	/* jiffies + sent_retries */
 	struct netns_ipvs	*ipvs;
 
 	/* Packet transmitter for different forwarding methods.  If it
@@ -884,6 +841,37 @@ struct ip_vs_conn {
 	int (*packet_xmit)(struct sk_buff *skb, struct ip_vs_conn *cp,
 			   struct ip_vs_protocol *pp, struct ip_vs_iphdr *iph);
 
+	/* State updated on the packet path. */
+	struct timer_list	timer;		/* Expiration timer */
+	volatile unsigned long	timeout;	/* timeout */
+	spinlock_t              lock;           /* lock for state transition */
+	refcount_t		refcnt;		/* reference count */
+	atomic_t                in_pkts;        /* incoming packet counter */
+	volatile __u16          state;          /* state info */
+	volatile __u16          old_state;      /* old state, to be used for
+						 * state transition triggered
+						 * synchronization
+						 */
+
+	/* Translation, helpers, persistence and lifetime management. */
+#ifdef CONFIG_IP_VS_FULLNAT
+	__be32			laddr;
+	__be16			lport;
+#endif
+	__u8			pe_data_len;
+	struct ip_vs_app        *app;           /* bound ip_vs_app object */
+	void                    *app_data;      /* Application private data */
+
+	struct_group(sync_conn_opt,
+		struct ip_vs_seq  in_seq;       /* incoming seq. struct */
+		struct ip_vs_seq  out_seq;      /* outgoing seq. struct */
+	);
+	atomic_t		n_control;	/* Number of controlled ones */
+	__u32			fwmark;		/* Fire wall mark from skb */
+	struct ip_vs_conn	*control;	/* Master control connection */
+	const struct ip_vs_pe	*pe;
+	char			*pe_data;
+	unsigned long		sync_endtime;	/* jiffies + sent_retries */
 	struct rcu_head		rcu_head;
 };
 
