@@ -79,6 +79,7 @@
 #define IP_VS_CONN_F_TUNNEL	0x0002		/* tunneling */
 #define IP_VS_CONN_F_DROUTE	0x0003		/* direct routing */
 #define IP_VS_CONN_F_BYPASS	0x0004		/* cache bypass */
+#define IP_VS_CONN_F_FULLNAT	0x0005		/* full NAT */
 #define IP_VS_CONN_F_SYNC	0x0020		/* entry created by sync */
 #define IP_VS_CONN_F_HASHED	0x0040		/* hashed entry */
 #define IP_VS_CONN_F_NOOUTPUT	0x0080		/* no output packets */
@@ -405,7 +406,14 @@ enum {
 
 	IPVS_DEST_ATTR_TUN_FLAGS,	/* tunnel flags */
 
+	IPVS_DEST_ATTR_FNAT_MODE,	/* u8, IPVS_FNAT_* */
 	__IPVS_DEST_ATTR_MAX,
+};
+
+enum {
+	IPVS_FNAT_AUTO,
+	IPVS_FNAT_POOL_ONLY,
+	IPVS_FNAT_ROUTE_ONLY,
 };
 
 #define IPVS_DEST_ATTR_MAX (__IPVS_DEST_ATTR_MAX - 1)
@@ -460,6 +468,7 @@ enum {
 	IPVS_INFO_ATTR_UNSPEC = 0,
 	IPVS_INFO_ATTR_VERSION,		/* IPVS version number */
 	IPVS_INFO_ATTR_CONN_TAB_SIZE,	/* size of connection hash table */
+	IPVS_INFO_ATTR_FNAT,		/* u8, highest supported mode */
 	__IPVS_INFO_ATTR_MAX,
 };
 

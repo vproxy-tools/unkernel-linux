@@ -789,6 +789,9 @@ struct ip_vs_proto_data *ip_vs_proto_data_get(struct netns_ipvs *ipvs,
 					      unsigned short proto);
 
 struct ip_vs_conn_param {
+#ifdef CONFIG_IP_VS_FULLNAT
+	struct sk_buff			*fnat_skb;
+#endif
 	struct netns_ipvs		*ipvs;
 	const union nf_inet_addr	*caddr;
 	const union nf_inet_addr	*vaddr;
@@ -833,7 +836,9 @@ struct ip_vs_conn {
 						 * state transition triggered
 						 * synchronization
 						 */
-	/* 2-byte hole */
+#ifdef CONFIG_IP_VS_FULLNAT
+	__be16			lport;
+#endif
 	/* 64/96 */
 
 	union nf_inet_addr      caddr;          /* client address */
@@ -863,7 +868,9 @@ struct ip_vs_conn {
 	spinlock_t              lock;           /* lock for state transition */
 	refcount_t		refcnt;		/* reference count */
 	atomic_t                in_pkts;        /* incoming packet counter */
-	/* 64-bit: 4-byte gap */
+#ifdef CONFIG_IP_VS_FULLNAT
+	__be32			laddr;
+#endif
 
 	/* 188/256 */
 	unsigned long		sync_endtime;	/* jiffies + sent_retries */
@@ -920,6 +927,7 @@ struct ip_vs_dest_user_kern {
 	/* Address family of addr */
 	u16			af;
 
+	u8			fnat_mode;
 	u16			tun_type;	/* tunnel type */
 	__be16			tun_port;	/* tunnel port */
 	u16			tun_flags;	/* tunnel flags */
@@ -984,6 +992,7 @@ struct ip_vs_dest {
 	atomic_t		weight;		/* server weight */
 	unsigned long		cflags;		/* config flags */
 	atomic_t		last_weight;	/* server latest weight */
+	u8			fnat_mode;
 	__u16			tun_type;	/* tunnel type */
 	__be16			tun_port;	/* tunnel port */
 	__u16			tun_flags;	/* tunnel flags */
@@ -1154,6 +1163,9 @@ struct ipvs_sync_daemon_cfg {
 
 /* IPVS in network namespace */
 struct netns_ipvs {
+#ifdef CONFIG_IP_VS_FULLNAT
+	struct ip_vs_fnat_net	*fnat;
+#endif
 	int			gen;		/* Generation */
 	int			enable;		/* enable like nf_hooks do */
 	/* Hash table: for real service lookups */
@@ -1641,6 +1653,9 @@ static inline void ip_vs_conn_fill_param(struct netns_ipvs *ipvs, int af, int pr
 					 __be16 vport,
 					 struct ip_vs_conn_param *p)
 {
+#ifdef CONFIG_IP_VS_FULLNAT
+	p->fnat_skb = NULL;
+#endif
 	p->ipvs = ipvs;
 	p->af = af;
 	p->protocol = protocol;
@@ -1704,6 +1719,7 @@ struct ip_vs_conn *ip_vs_conn_new(const struct ip_vs_conn_param *p, int dest_af,
 				  const union nf_inet_addr *daddr,
 				  __be16 dport, unsigned int flags,
 				  struct ip_vs_dest *dest, __u32 fwmark);
+void ip_vs_conn_del_put(struct ip_vs_conn *cp);
 void ip_vs_conn_expire_now(struct ip_vs_conn *cp);
 
 const char *ip_vs_state_name(const struct ip_vs_conn *cp);
@@ -2045,6 +2061,8 @@ static inline char ip_vs_fwd_tag(struct ip_vs_conn *cp)
 	char fwd;
 
 	switch (IP_VS_FWD_METHOD(cp)) {
+	case IP_VS_CONN_F_FULLNAT:
+		fwd = 'F'; break;
 	case IP_VS_CONN_F_MASQ:
 		fwd = 'M'; break;
 	case IP_VS_CONN_F_LOCALNODE:
@@ -2061,10 +2079,38 @@ static inline char ip_vs_fwd_tag(struct ip_vs_conn *cp)
 	return fwd;
 }
 
+struct ip_vs_conn *ip_vs_fnat_new(struct ip_vs_conn_param *p,
+				  struct ip_vs_dest *dest, struct sk_buff *skb,
+				  bool *existing);
+bool ip_vs_fnat_bind(struct ip_vs_conn *cp, struct sk_buff *skb);
+bool ip_vs_fnat_redirect(struct sk_buff *skb, struct ip_vs_conn *cp, bool reply);
+bool ip_vs_fnat_rewrite(struct sk_buff *skb, struct ip_vs_conn *cp,
+			struct ip_vs_iphdr *iph, bool reply);
+int ip_vs_fnat_xmit(struct sk_buff *skb, struct ip_vs_conn *cp,
+		    struct ip_vs_protocol *pp, struct ip_vs_iphdr *iph);
+int ip_vs_fnat_reply(struct sk_buff *skb, struct ip_vs_conn *cp,
+		     struct ip_vs_iphdr *iph);
+int ip_vs_fnat_init(void);
+void ip_vs_fnat_exit(void);
+int ip_vs_fnat_net_init(struct netns_ipvs *ipvs);
+void ip_vs_fnat_net_exit(struct netns_ipvs *ipvs);
+void ip_vs_fnat_vip(struct netns_ipvs *ipvs, __be32 addr);
+int ip_vs_fnat_enable(struct netns_ipvs *ipvs);
+void ip_vs_fnat_sync_skip(struct netns_ipvs *ipvs);
+void ip_vs_fnat_route_error(struct netns_ipvs *ipvs);
+bool ip_vs_fnat_reserve(struct ip_vs_conn *cp, int index, __be32 src);
+void ip_vs_fnat_release(struct ip_vs_conn *cp, bool rollback);
+
+static inline bool ip_vs_fnat(const struct ip_vs_conn *cp)
+{
+	return IS_ENABLED(CONFIG_IP_VS_FULLNAT) &&
+	       IP_VS_FWD_METHOD(cp) == IP_VS_CONN_F_FULLNAT;
+}
+
 /* Check if connection uses double hashing */
 static inline bool ip_vs_conn_use_hash2(struct ip_vs_conn *cp)
 {
-	return IP_VS_FWD_METHOD(cp) == IP_VS_CONN_F_MASQ &&
+	return (IP_VS_FWD_METHOD(cp) == IP_VS_CONN_F_MASQ || ip_vs_fnat(cp)) &&
 	       !(cp->flags & IP_VS_CONN_F_TEMPLATE);
 }
 

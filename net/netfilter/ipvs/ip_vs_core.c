@@ -723,9 +723,18 @@ ip_vs_schedule(struct ip_vs_service *svc, struct sk_buff *skb,
 
 		ip_vs_conn_fill_param(svc->ipvs, svc->af, iph->protocol,
 				      caddr, cport, vaddr, vport, &p);
-		cp = ip_vs_conn_new(&p, dest->af, &dest->addr,
-				    dest->port ? dest->port : vport,
-				    flags, dest, skb->mark);
+		if (IS_ENABLED(CONFIG_IP_VS_FULLNAT) &&
+		    IP_VS_DFWD_METHOD(dest) == IP_VS_CONN_F_FULLNAT) {
+			bool existing = false;
+
+			cp = ip_vs_fnat_new(&p, dest, skb, &existing);
+			if (existing)
+				return cp;
+		} else {
+			cp = ip_vs_conn_new(&p, dest->af, &dest->addr,
+					    dest->port ? dest->port : vport,
+					    flags, dest, skb->mark);
+		}
 		if (!cp) {
 			*ignored = -1;
 			return NULL;
@@ -1036,7 +1045,7 @@ static int handle_response_icmp(int af, struct sk_buff *skb,
 	unsigned int ctoff = ciph->len;
 	bool has_ports = false;
 
-	if (IP_VS_FWD_METHOD(cp) != IP_VS_CONN_F_MASQ)
+	if (!ip_vs_fnat(cp) && IP_VS_FWD_METHOD(cp) != IP_VS_CONN_F_MASQ)
 		goto after_nat;
 
 	/* Ensure the checksum is correct */
@@ -1044,6 +1053,14 @@ static int handle_response_icmp(int af, struct sk_buff *skb,
 		/* Failed checksum! */
 		IP_VS_DBG_BUF(1, "Forward ICMP: failed checksum from %s!\n",
 			      IP_VS_DBG_ADDR(af, snet));
+		goto out;
+	}
+
+	if (ip_vs_fnat(cp)) {
+		if (hooknum == NF_INET_LOCAL_IN) {
+			ip_vs_out_stats(cp, skb);
+			verdict = ip_vs_fnat_reply(skb, cp, ciph);
+		}
 		goto out;
 	}
 
@@ -1440,6 +1457,18 @@ handle_response(int af, struct sk_buff *skb, struct ip_vs_proto_data *pd,
 		unsigned int hooknum)
 {
 	struct ip_vs_protocol *pp = pd->pp;
+
+	if (ip_vs_fnat(cp)) {
+		int verdict;
+
+		if (hooknum != NF_INET_LOCAL_IN)
+			goto drop;
+		ip_vs_out_stats(cp, skb);
+		ip_vs_set_state(cp, IP_VS_DIR_OUTPUT, skb, pd, iph->len);
+		verdict = ip_vs_fnat_reply(skb, cp, iph);
+		ip_vs_conn_put(cp);
+		return verdict;
+	}
 
 	if (IP_VS_FWD_METHOD(cp) != IP_VS_CONN_F_MASQ)
 		goto after_nat;
@@ -1901,7 +1930,7 @@ ip_vs_in_icmp(struct netns_ipvs *ipvs, struct sk_buff *skb, int *related,
 	verdict = NF_DROP;
 
 	/* Ensure the checksum is correct */
-	if ((IP_VS_FWD_METHOD(cp) == IP_VS_CONN_F_MASQ || tunnel) &&
+	if ((IP_VS_FWD_METHOD(cp) == IP_VS_CONN_F_MASQ || ip_vs_fnat(cp) || tunnel) &&
 	    !ip_vs_checksum_common_check(skb, ihl, IPPROTO_ICMP, AF_INET)) {
 		/* Failed checksum! */
 		IP_VS_DBG(1, "Incoming ICMP: failed checksum from %pI4!\n",
@@ -1978,6 +2007,9 @@ ignore_tunnel:
 		verdict = NF_STOLEN;
 		goto out;
 	}
+
+	if (ip_vs_fnat(cp) && hooknum != NF_INET_LOCAL_IN)
+		goto out;
 
 	/* do the statistics and put it back */
 	ip_vs_in_stats(cp, skb);
@@ -2207,7 +2239,11 @@ ip_vs_in_hook(void *priv, struct sk_buff *skb, const struct nf_hook_state *state
 			}
 		}
 
-		if (resched) {
+		if (resched && ip_vs_fnat(cp)) {
+			/* Unlink the old tuple before first-packet deduplication. */
+			ip_vs_conn_del_put(cp);
+			cp = NULL;
+		} else if (resched) {
 			if (!old_ct) {
 				spin_lock_bh(&cp->lock);
 				cp->flags &= ~IP_VS_CONN_F_NFCT;
@@ -2514,6 +2550,8 @@ static int __net_init __ip_vs_init(struct net *net)
 	if (ip_vs_conn_net_init(ipvs) < 0)
 		goto conn_fail;
 
+	if (IS_ENABLED(CONFIG_IP_VS_FULLNAT) && ip_vs_fnat_net_init(ipvs))
+		goto fnat_fail;
 	if (ip_vs_sync_net_init(ipvs) < 0)
 		goto sync_fail;
 
@@ -2523,6 +2561,9 @@ static int __net_init __ip_vs_init(struct net *net)
  */
 
 sync_fail:
+	if (IS_ENABLED(CONFIG_IP_VS_FULLNAT))
+		ip_vs_fnat_net_exit(ipvs);
+fnat_fail:
 	ip_vs_conn_net_cleanup(ipvs);
 conn_fail:
 	ip_vs_app_net_cleanup(ipvs);
@@ -2546,6 +2587,8 @@ static void __net_exit __ip_vs_cleanup_batch(struct list_head *net_list)
 	list_for_each_entry(net, net_list, exit_list) {
 		ipvs = net_ipvs(net);
 		ip_vs_conn_net_cleanup(ipvs);
+		if (IS_ENABLED(CONFIG_IP_VS_FULLNAT))
+			ip_vs_fnat_net_exit(ipvs);
 		ip_vs_app_net_cleanup(ipvs);
 		ip_vs_protocol_net_cleanup(ipvs);
 		ip_vs_control_net_cleanup(ipvs);
@@ -2610,8 +2653,15 @@ static int __init ip_vs_init(void)
 	if (ret < 0)
 		goto cleanup_sub;
 
+	if (IS_ENABLED(CONFIG_IP_VS_FULLNAT)) {
+		ret = ip_vs_fnat_init();
+		if (ret)
+			goto cleanup_dev;
+	}
 	ret = ip_vs_register_nl_ioctl();
 	if (ret < 0) {
+		if (IS_ENABLED(CONFIG_IP_VS_FULLNAT))
+			ip_vs_fnat_exit();
 		pr_err("can't register netlink/ioctl.\n");
 		goto cleanup_dev;
 	}
@@ -2636,6 +2686,8 @@ exit:
 static void __exit ip_vs_cleanup(void)
 {
 	ip_vs_unregister_nl_ioctl();
+	if (IS_ENABLED(CONFIG_IP_VS_FULLNAT))
+		ip_vs_fnat_exit();
 	unregister_pernet_device(&ipvs_core_dev_ops);
 	unregister_pernet_subsys(&ipvs_core_ops);	/* free ip_vs struct */
 	ip_vs_conn_cleanup();

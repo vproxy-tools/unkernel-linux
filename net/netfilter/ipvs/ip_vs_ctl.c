@@ -1376,14 +1376,14 @@ __ip_vs_update_dest(struct ip_vs_service *svc, struct ip_vs_dest *dest,
 	dest->tun_type = udest->tun_type;
 	dest->tun_port = udest->tun_port;
 	dest->tun_flags = udest->tun_flags;
+	WRITE_ONCE(dest->fnat_mode, udest->fnat_mode);
 
-	/* set the IP_VS_CONN_F_NOOUTPUT flag if not masquerading/NAT */
-	if ((conn_flags & IP_VS_CONN_F_FWD_MASK) != IP_VS_CONN_F_MASQ) {
-		conn_flags |= IP_VS_CONN_F_NOOUTPUT;
-	} else {
+	if ((conn_flags & IP_VS_CONN_F_FWD_MASK) == IP_VS_CONN_F_MASQ) {
 		/* FTP-NAT requires conntrack for mangling */
 		if (svc->port == FTPPORT)
 			ip_vs_register_conntrack(svc);
+	} else if ((conn_flags & IP_VS_CONN_F_FWD_MASK) != IP_VS_CONN_F_FULLNAT) {
+		conn_flags |= IP_VS_CONN_F_NOOUTPUT;
 	}
 	atomic_set(&dest->conn_flags, conn_flags);
 	/* Put the real service in rs_table if not present. */
@@ -1507,6 +1507,37 @@ err_alloc:
 }
 
 
+static int ip_vs_check_fnat(struct ip_vs_service *svc,
+			    struct ip_vs_dest_user_kern *udest)
+{
+	unsigned int method = udest->conn_flags & IP_VS_CONN_F_FWD_MASK;
+	struct ip_vs_dest *first;
+
+	/* All servers of a service must agree on first-packet handling. */
+	first = list_first_entry_or_null(&svc->destinations, struct ip_vs_dest, n_list);
+	if (first && (IP_VS_DFWD_METHOD(first) == IP_VS_CONN_F_FULLNAT) !=
+	    (method == IP_VS_CONN_F_FULLNAT))
+		return -EBUSY;
+
+	if (method != IP_VS_CONN_F_FULLNAT)
+		return udest->fnat_mode || method > IP_VS_CONN_F_FULLNAT ? -EINVAL : 0;
+
+	if (!IS_ENABLED(CONFIG_IP_VS_FULLNAT) ||
+	    svc->af != AF_INET || udest->af != AF_INET ||
+	    (svc->protocol != IPPROTO_TCP && svc->protocol != IPPROTO_UDP) ||
+	    !ip_vs_proto_get(svc->protocol) ||
+	    inet_addr_type(svc->ipvs->net, udest->addr.ip) != RTN_UNICAST ||
+	    svc->fwmark || !svc->port || svc->port == FTPPORT ||
+	    svc->flags & (IP_VS_SVC_F_PERSISTENT | IP_VS_SVC_F_ONEPACKET) ||
+	    rcu_access_pointer(svc->pe))
+		return -EOPNOTSUPP;
+	if (udest->fnat_mode > IPVS_FNAT_ROUTE_ONLY ||
+	    udest->conn_flags != IP_VS_CONN_F_FULLNAT ||
+	    udest->tun_type || udest->tun_flags || udest->tun_port)
+		return -EINVAL;
+	return ip_vs_fnat_enable(svc->ipvs);
+}
+
 /*
  *	Add a destination into an existing service
  */
@@ -1517,6 +1548,10 @@ ip_vs_add_dest(struct ip_vs_service *svc, struct ip_vs_dest_user_kern *udest)
 	union nf_inet_addr daddr;
 	__be16 dport = udest->port;
 	int ret;
+
+	ret = ip_vs_check_fnat(svc, udest);
+	if (ret)
+		return ret;
 
 	if (udest->weight < 0) {
 		pr_err("%s(): server weight less than zero\n", __func__);
@@ -1593,6 +1628,11 @@ ip_vs_edit_dest(struct ip_vs_service *svc, struct ip_vs_dest_user_kern *udest)
 	struct ip_vs_dest *dest;
 	union nf_inet_addr daddr;
 	__be16 dport = udest->port;
+	int ret;
+
+	ret = ip_vs_check_fnat(svc, udest);
+	if (ret)
+		return ret;
 
 	if (udest->weight < 0) {
 		pr_err("%s(): server weight less than zero\n", __func__);
@@ -1915,6 +1955,8 @@ ip_vs_add_service(struct netns_ipvs *ipvs, struct ip_vs_service_user_kern *u,
 
 	/* Hash the service into the service table */
 	ip_vs_svc_hash(svc);
+	if (IS_ENABLED(CONFIG_IP_VS_FULLNAT) && svc->af == AF_INET && !svc->fwmark)
+		ip_vs_fnat_vip(ipvs, svc->addr.ip);
 
 	/* Schedule resize work */
 	if (grow && !test_and_set_bit(IP_VS_WORK_SVC_RESIZE, &ipvs->work_flags))
@@ -1972,6 +2014,15 @@ ip_vs_edit_service(struct ip_vs_service *svc, struct ip_vs_service_user_kern *u)
 	bool new_pe_conn_out, old_pe_conn_out;
 	struct netns_ipvs *ipvs = svc->ipvs;
 	int af_id = ip_vs_af_index(svc->af);
+
+	if ((u->flags & (IP_VS_SVC_F_PERSISTENT | IP_VS_SVC_F_ONEPACKET)) ||
+	    (u->pe_name && *u->pe_name)) {
+		struct ip_vs_dest *dest;
+
+		list_for_each_entry(dest, &svc->destinations, n_list)
+			if (IP_VS_DFWD_METHOD(dest) == IP_VS_CONN_F_FULLNAT)
+				return -EOPNOTSUPP;
+	}
 
 	/*
 	 * Lookup the scheduler, by 'u->sched_name'
@@ -2929,6 +2980,8 @@ struct ip_vs_iter {
 static inline const char *ip_vs_fwd_name(unsigned int flags)
 {
 	switch (flags & IP_VS_CONN_F_FWD_MASK) {
+	case IP_VS_CONN_F_FULLNAT:
+		return "FullNat";
 	case IP_VS_CONN_F_LOCALNODE:
 		return "Local";
 	case IP_VS_CONN_F_TUNNEL:
@@ -3539,6 +3592,11 @@ do_ip_vs_set_ctl(struct sock *sk, int cmd, sockptr_t ptr, unsigned int len)
 	 * structs to extended internal versions */
 	ip_vs_copy_usvc_compat(&usvc, usvc_compat);
 	ip_vs_copy_udest_compat(&udest, udest_compat);
+	if ((cmd == IP_VS_SO_SET_ADDDEST || cmd == IP_VS_SO_SET_EDITDEST) &&
+	    (udest.conn_flags & IP_VS_CONN_F_FWD_MASK) == IP_VS_CONN_F_FULLNAT) {
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
+	}
 
 	if (cmd == IP_VS_SO_SET_ZERO) {
 		/* if no service address is set, zero counters in all */
@@ -4025,6 +4083,7 @@ static const struct nla_policy ip_vs_dest_policy[IPVS_DEST_ATTR_MAX + 1] = {
 	[IPVS_DEST_ATTR_TUN_TYPE]	= { .type = NLA_U8 },
 	[IPVS_DEST_ATTR_TUN_PORT]	= { .type = NLA_U16 },
 	[IPVS_DEST_ATTR_TUN_FLAGS]	= { .type = NLA_U16 },
+	[IPVS_DEST_ATTR_FNAT_MODE]	= { .type = NLA_U8 },
 };
 
 static int ip_vs_genl_fill_stats(struct sk_buff *skb, int container_type,
@@ -4313,6 +4372,10 @@ static int ip_vs_genl_fill_dest(struct sk_buff *skb, struct ip_vs_dest *dest)
 	if (!nl_dest)
 		return -EMSGSIZE;
 
+	if (IP_VS_DFWD_METHOD(dest) == IP_VS_CONN_F_FULLNAT &&
+	    nla_put_u8(skb, IPVS_DEST_ATTR_FNAT_MODE, READ_ONCE(dest->fnat_mode)))
+		goto nla_put_failure;
+
 	if (nla_put(skb, IPVS_DEST_ATTR_ADDR, sizeof(dest->addr), &dest->addr) ||
 	    nla_put_be16(skb, IPVS_DEST_ATTR_PORT, dest->port) ||
 	    nla_put_u32(skb, IPVS_DEST_ATTR_FWD_METHOD,
@@ -4459,6 +4522,14 @@ static int ip_vs_genl_parse_dest(struct ip_vs_dest_user_kern *udest,
 		if (!(nla_fwd && nla_weight && nla_u_thresh && nla_l_thresh))
 			return -EINVAL;
 
+		if ((nla_get_u32(nla_fwd) & IP_VS_CONN_F_FWD_MASK) == IP_VS_CONN_F_FULLNAT &&
+		    nla_get_u32(nla_fwd) != IP_VS_CONN_F_FULLNAT)
+			return -EINVAL;
+		if (attrs[IPVS_DEST_ATTR_FNAT_MODE]) {
+			if (nla_get_u32(nla_fwd) != IP_VS_CONN_F_FULLNAT)
+				return -EINVAL;
+			udest->fnat_mode = nla_get_u8(attrs[IPVS_DEST_ATTR_FNAT_MODE]);
+		}
 		udest->conn_flags = nla_get_u32(nla_fwd)
 				    & IP_VS_CONN_F_FWD_MASK;
 		udest->weight = nla_get_u32(nla_weight);
@@ -4888,6 +4959,9 @@ static int ip_vs_genl_get_cmd(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	case IPVS_CMD_GET_INFO:
+		if (IS_ENABLED(CONFIG_IP_VS_FULLNAT) &&
+		    nla_put_u8(msg, IPVS_INFO_ATTR_FNAT, IPVS_FNAT_ROUTE_ONLY))
+			goto nla_put_failure;
 		if (nla_put_u32(msg, IPVS_INFO_ATTR_VERSION,
 				IP_VS_VERSION_CODE) ||
 		    nla_put_u32(msg, IPVS_INFO_ATTR_CONN_TAB_SIZE,

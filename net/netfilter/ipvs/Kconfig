@@ -26,6 +26,15 @@ menuconfig IP_VS
 
 if IP_VS
 
+config IP_VS_FULLNAT
+	bool "IPv4 full NAT forwarding"
+	depends on IP_VS_PROTO_TCP || IP_VS_PROTO_UDP
+	help
+	  Translate both endpoints of remote TCP and UDP connections using
+	  IPVS connection state. Select local addresses by output route and
+	  address protocol. No Netfilter connection tracking is required.
+	  Leave this disabled unless you manage a dedicated port range.
+
 config	IP_VS_IPV6
 	bool "IPv6 support for IPVS"
 	depends on IPV6 = y || IP_VS = IPV6

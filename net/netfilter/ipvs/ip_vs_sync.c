@@ -466,6 +466,11 @@ static int ip_vs_sync_conn_needed(struct netns_ipvs *ipvs,
 	int sync_period;
 	int force;
 
+	if (ip_vs_fnat(cp)) {
+		ip_vs_fnat_sync_skip(ipvs);
+		return 0;
+	}
+
 	/* Check if we sync in current state */
 	if (unlikely(cp->flags & IP_VS_CONN_F_TEMPLATE))
 		force = 0;
@@ -848,8 +853,20 @@ static void ip_vs_proc_conn(struct netns_ipvs *ipvs, struct ip_vs_conn_param *pa
 	struct ip_vs_dest *dest;
 	struct ip_vs_conn *cp;
 
+	if ((flags & IP_VS_CONN_F_FWD_MASK) == IP_VS_CONN_F_FULLNAT) {
+		if (IS_ENABLED(CONFIG_IP_VS_FULLNAT))
+			ip_vs_fnat_sync_skip(ipvs);
+		kfree(param->pe_data);
+		return;
+	}
 	if (!(flags & IP_VS_CONN_F_TEMPLATE)) {
 		cp = ip_vs_conn_in_get(param);
+		if (cp && ip_vs_fnat(cp)) {
+			ip_vs_fnat_sync_skip(ipvs);
+			__ip_vs_conn_put(cp);
+			kfree(param->pe_data);
+			return;
+		}
 		if (cp && ((cp->dport != dport) ||
 			   !ip_vs_addr_equal(cp->daf, &cp->daddr, daddr))) {
 			if (!(flags & IP_VS_CONN_F_INACTIVE)) {

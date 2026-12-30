@@ -236,7 +236,15 @@ static unsigned int ip_vs_conn_hashkey_conn(struct ip_vs_rht *t,
 					    bool out)
 {
 	struct ip_vs_conn_param p;
+#ifdef CONFIG_IP_VS_FULLNAT
+	union nf_inet_addr local;
 
+	if (out && ip_vs_fnat(cp)) {
+		local.ip = cp->laddr;
+		return ip_vs_conn_hashkey(t, AF_INET, cp->protocol, &local, cp->lport,
+					  &cp->daddr, cp->dport);
+	}
+#endif
 	if (!out)
 		ip_vs_conn_fill_param(cp->ipvs, cp->af, cp->protocol,
 				      &cp->caddr, cp->cport, &cp->vaddr,
@@ -564,6 +572,17 @@ struct ip_vs_conn *ip_vs_conn_out_get(const struct ip_vs_conn_param *p)
 				if (READ_ONCE(hn->hash_key) != hash_key)
 					continue;
 				cp = ip_vs_hn_to_conn(hn);
+#ifdef CONFIG_IP_VS_FULLNAT
+				if (ip_vs_fnat(cp)) {
+					if (hn->dir && p->af == AF_INET &&
+					    p->vport == cp->lport && p->cport == cp->dport &&
+					    p->vaddr->ip == cp->laddr &&
+					    p->caddr->ip == cp->daddr.ip &&
+					    p->protocol == cp->protocol && __ip_vs_conn_get(cp))
+						goto out;
+					continue;
+				}
+#endif
 				if (p->vport != cp->cport)
 					continue;
 
@@ -1023,6 +1042,11 @@ out:
 static inline void ip_vs_bind_xmit(struct ip_vs_conn *cp)
 {
 	switch (IP_VS_FWD_METHOD(cp)) {
+#ifdef CONFIG_IP_VS_FULLNAT
+	case IP_VS_CONN_F_FULLNAT:
+		cp->packet_xmit = ip_vs_fnat_xmit;
+		break;
+#endif
 	case IP_VS_CONN_F_MASQ:
 		cp->packet_xmit = ip_vs_nat_xmit;
 		break;
@@ -1181,7 +1205,7 @@ void ip_vs_try_bind_dest(struct ip_vs_conn *cp)
 	dest = ip_vs_find_dest(cp->ipvs, cp->af, cp->af, &cp->daddr,
 			       cp->dport, &cp->vaddr, cp->vport,
 			       cp->protocol, cp->fwmark, cp->flags);
-	if (dest) {
+	if (dest && IP_VS_DFWD_METHOD(dest) != IP_VS_CONN_F_FULLNAT) {
 		struct ip_vs_proto_data *pd;
 
 		spin_lock_bh(&cp->lock);
@@ -1334,7 +1358,7 @@ static void ip_vs_conn_del(struct ip_vs_conn *cp)
 }
 
 /* Try to delete connection while holding reference */
-static void ip_vs_conn_del_put(struct ip_vs_conn *cp)
+void ip_vs_conn_del_put(struct ip_vs_conn *cp)
 {
 	if (timer_delete(&cp->timer)) {
 		/* Drop cp->control chain too */
@@ -1394,6 +1418,8 @@ static void ip_vs_conn_expire(struct timer_list *t)
 
 		if (unlikely(cp->app != NULL))
 			ip_vs_unbind_app(cp);
+		if (ip_vs_fnat(cp))
+			ip_vs_fnat_release(cp, false);
 		ip_vs_unbind_dest(cp);
 		if (unlikely(cp->flags & IP_VS_CONN_F_NO_CPORT)) {
 			int af_id = ip_vs_af_index(cp->af);
@@ -1456,6 +1482,12 @@ ip_vs_conn_new(const struct ip_vs_conn_param *p, int dest_af,
 	int count = atomic_read(&ipvs->conn_count);
 	int max = sysctl_conn_max(ipvs);
 
+#ifdef CONFIG_IP_VS_FULLNAT
+	/* Only ip_vs_fnat_new() can supply a validated first packet. */
+	if (dest && IP_VS_DFWD_METHOD(dest) == IP_VS_CONN_F_FULLNAT &&
+	    (flags || !p->fnat_skb))
+		return NULL;
+#endif
 	do {
 		if (count >= max)
 			return NULL;
@@ -1541,6 +1573,18 @@ ip_vs_conn_new(const struct ip_vs_conn_param *p, int dest_af,
 #endif
 		ip_vs_bind_xmit(cp);
 
+#ifdef CONFIG_IP_VS_FULLNAT
+	if (ip_vs_fnat(cp)) {
+		if (!ip_vs_fnat_bind(cp, p->fnat_skb)) {
+			ip_vs_unbind_dest(cp);
+			kmem_cache_free(ip_vs_conn_cachep, cp);
+			atomic_dec(&ipvs->conn_count);
+			return NULL;
+		}
+		ip_vs_conn_hash(cp);
+		return cp;
+	}
+#endif
 	if (unlikely(pd && atomic_read(&pd->appcnt)))
 		ip_vs_bind_app(cp, pd->pp);
 
@@ -1740,6 +1784,32 @@ static const struct seq_operations ip_vs_conn_seq_ops = {
 	.stop  = ip_vs_conn_seq_stop,
 	.show  = ip_vs_conn_seq_show,
 };
+
+#ifdef CONFIG_IP_VS_FULLNAT
+static int fnat_conn_show(struct seq_file *seq, void *v)
+{
+	const struct ip_vs_conn *cp;
+
+	if (v == SEQ_START_TOKEN) {
+		seq_puts(seq, "Protocol Client Virtual Real Local\n");
+		return 0;
+	}
+	cp = ip_vs_hn0_to_conn((struct ip_vs_conn_hnode *)v);
+	if (ip_vs_fnat(cp))
+		seq_printf(seq, "%s %pI4:%u %pI4:%u %pI4:%u %pI4:%u\n",
+			   ip_vs_proto_name(cp->protocol),
+			   &cp->caddr.ip, ntohs(cp->cport), &cp->vaddr.ip, ntohs(cp->vport),
+			   &cp->daddr.ip, ntohs(cp->dport), &cp->laddr, ntohs(cp->lport));
+	return 0;
+}
+
+static const struct seq_operations fnat_conn_ops = {
+	.start = ip_vs_conn_seq_start,
+	.next  = ip_vs_conn_seq_next,
+	.stop  = ip_vs_conn_seq_stop,
+	.show  = fnat_conn_show,
+};
+#endif
 
 static const char *ip_vs_origin_name(unsigned int flags)
 {
@@ -2084,6 +2154,13 @@ int __net_init ip_vs_conn_net_init(struct netns_ipvs *ipvs)
 			     &ip_vs_conn_sync_seq_ops,
 			     sizeof(struct ip_vs_iter_state)))
 		goto err_conn_sync;
+#ifdef CONFIG_IP_VS_FULLNAT
+	if (!proc_create_net("ip_vs_fnat_conn", 0400, ipvs->net->proc_net,
+			     &fnat_conn_ops, sizeof(struct ip_vs_iter_state))) {
+		remove_proc_entry("ip_vs_conn_sync", ipvs->net->proc_net);
+		goto err_conn_sync;
+	}
+#endif
 #endif
 
 	return 0;
@@ -2101,6 +2178,8 @@ void __net_exit ip_vs_conn_net_cleanup(struct netns_ipvs *ipvs)
 	/* flush all the connection entries first */
 	ip_vs_conn_flush(ipvs);
 #ifdef CONFIG_PROC_FS
+	if (IS_ENABLED(CONFIG_IP_VS_FULLNAT))
+		remove_proc_entry("ip_vs_fnat_conn", ipvs->net->proc_net);
 	remove_proc_entry("ip_vs_conn", ipvs->net->proc_net);
 	remove_proc_entry("ip_vs_conn_sync", ipvs->net->proc_net);
 #endif

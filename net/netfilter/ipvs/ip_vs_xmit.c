@@ -779,6 +779,40 @@ ip_vs_bypass_xmit_v6(struct sk_buff *skb, struct ip_vs_conn *cp,
 }
 #endif
 
+#ifdef CONFIG_IP_VS_FULLNAT
+static int fnat_xmit(struct sk_buff *skb, struct ip_vs_conn *cp,
+		     struct ip_vs_iphdr *iph, bool reply)
+{
+	struct dst_entry *dst;
+
+	if (!ip_vs_fnat_redirect(skb, cp, reply))
+		goto drop;
+	dst = skb_dst(skb);
+	if (!decrement_ttl(cp->ipvs, AF_INET, skb) ||
+	    !ensure_mtu_is_adequate(cp->ipvs, AF_INET, 0, iph, skb, dst_mtu(dst)) ||
+	    skb_cow(skb, dst->dev->hard_header_len) ||
+	    !ip_vs_fnat_rewrite(skb, cp, iph, reply))
+		goto drop;
+	skb->ignore_df = 1;
+	return ip_vs_nat_send_or_cont(NFPROTO_IPV4, skb, cp, 0);
+drop:
+	kfree_skb(skb);
+	return NF_STOLEN;
+}
+
+int ip_vs_fnat_xmit(struct sk_buff *skb, struct ip_vs_conn *cp,
+		    struct ip_vs_protocol *pp, struct ip_vs_iphdr *iph)
+{
+	return fnat_xmit(skb, cp, iph, false);
+}
+
+int ip_vs_fnat_reply(struct sk_buff *skb, struct ip_vs_conn *cp,
+		     struct ip_vs_iphdr *iph)
+{
+	return fnat_xmit(skb, cp, iph, true);
+}
+#endif
+
 /*
  *      NAT transmitter (only for outside-to-inside nat forwarding)
  *      Not used for related ICMP
