@@ -11,6 +11,7 @@ obj-$(CONFIG_IPVLAN) += ipvlan/
 obj-$(CONFIG_IPVTAP) += ipvlan/
 obj-$(CONFIG_DUMMY) += dummy.o
 obj-$(CONFIG_KWNET) += kwnet.o
+obj-$(CONFIG_KW_DPDK) += ukdpdk/
 obj-$(CONFIG_WIREGUARD) += wireguard/
 obj-$(CONFIG_OVPN) += ovpn/
 obj-$(CONFIG_EQUALIZER) += eql.o

@@ -60,6 +60,7 @@ static const struct {
 		UK_IMG_FLAG_HOST_FILE |
 		(IS_ENABLED(CONFIG_INET) ? UK_IMG_FLAG_HOST_SOCKET : 0) |
 		(IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0) |
+		(IS_ENABLED(CONFIG_KW_DPDK) ? UK_IMG_FLAG_DPDK : 0) |
 		(IS_ENABLED(CONFIG_PAGE_REPORTING) ? UK_IMG_FLAG_PAGE_REPORTING : 0) |
 		(UK_BASE_ALIGN < THREAD_SIZE ? UK_IMG_FLAG_REL_STACK : 0),
 		THREAD_SIZE,
@@ -544,6 +545,9 @@ void __init uk_native_reserve(void)
 		uk_native_reserve_pool(boot.nr_cpus);
 	if (IS_ENABLED(CONFIG_XDP_SOCKETS))
 		kwumem_reserve();
+#ifdef CONFIG_KW_DPDK
+	uk_dpdk_reserve();
+#endif
 }
 
 void __init setup_boot_rng(void)
