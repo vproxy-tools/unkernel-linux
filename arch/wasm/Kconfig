@@ -69,6 +69,11 @@ config KW_NATIVE
 	imply PAGE_REPORTING
 	def_bool "$(KW_NATIVE)" = "x86_64" || "$(KW_NATIVE)" = "aarch64"
 
+# VMALLOC_FLAT needs a contiguous 16 MiB allocation for 2^21 IPVS buckets.
+config ARCH_FORCE_MAX_ORDER
+	int
+	default 12 if IP_VS
+
 config KW_DPDK
 	def_bool y
 	depends on KW_NATIVE && SMP && CPU_ISOLATION && CPUSETS && NET

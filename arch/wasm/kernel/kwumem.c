@@ -103,7 +103,8 @@ static int kwumem_mmap(struct file *file, struct vm_area_struct *vma)
 	if (!mem->base) {
 		if (off)
 			return -EINVAL;
-		if (get_order(len) > MAX_PAGE_ORDER)
+		/* Large UMEM mappings require the explicit kwumem=16M pool. */
+		if (len > SZ_4M)
 			mem->base = kwumem_acquire(len);
 		else
 			mem->base = alloc_pages_exact(len, GFP_KERNEL_ACCOUNT |
