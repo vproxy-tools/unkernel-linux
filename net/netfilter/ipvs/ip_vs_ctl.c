@@ -47,6 +47,8 @@
 
 #include <net/ip_vs.h>
 
+#include "ip_vs_pool.h"
+
 MODULE_ALIAS_GENL_FAMILY(IPVS_GENL_NAME);
 
 static struct lock_class_key __ipvs_service_key;
@@ -3264,6 +3266,9 @@ static int ip_vs_status_show(struct seq_file *seq, void *v)
 	u32 sum1;
 	u32 sum;
 	int i;
+
+	if (ip_vs_conn_pool_size && net_eq(net, &init_net))
+		ip_vs_pool_show(seq);
 
 	/* Info for conns */
 	rcu_read_lock();

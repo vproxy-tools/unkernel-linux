@@ -35,6 +35,7 @@
 #include <net/net_namespace.h>
 #include <net/ip_vs.h>
 
+#include "ip_vs_pool.h"
 
 #ifndef CONFIG_IP_VS_TAB_BITS
 #define CONFIG_IP_VS_TAB_BITS	12
@@ -1343,6 +1344,14 @@ int ip_vs_check_template(struct ip_vs_conn *ct, struct ip_vs_dest *cdest)
 	return 1;
 }
 
+static void ip_vs_conn_free(struct ip_vs_conn *cp, bool deferred)
+{
+	if (ip_vs_conn_pool_size)
+		ip_vs_pool_put(cp, deferred);
+	else
+		kmem_cache_free(ip_vs_conn_cachep, cp);
+}
+
 static void ip_vs_conn_rcu_free(struct rcu_head *head)
 {
 	struct ip_vs_conn *cp = container_of(head, struct ip_vs_conn,
@@ -1350,7 +1359,7 @@ static void ip_vs_conn_rcu_free(struct rcu_head *head)
 
 	ip_vs_pe_put(cp->pe);
 	kfree(cp->pe_data);
-	kmem_cache_free(ip_vs_conn_cachep, cp);
+	ip_vs_conn_free(cp, !(cp->flags & IP_VS_CONN_F_ONE_PACKET));
 }
 
 /* Try to delete connection while not holding reference */
@@ -1433,10 +1442,13 @@ static void ip_vs_conn_expire(struct timer_list *t)
 
 			atomic_dec(&ipvs->no_cport_conns[af_id]);
 		}
-		if (cp->flags & IP_VS_CONN_F_ONE_PACKET)
+		if (cp->flags & IP_VS_CONN_F_ONE_PACKET) {
 			ip_vs_conn_rcu_free(&cp->rcu_head);
-		else
+		} else {
+			if (ip_vs_conn_pool_size)
+				ip_vs_pool_defer();
 			call_rcu(&cp->rcu_head, ip_vs_conn_rcu_free);
+		}
 		atomic_dec(&ipvs->conn_count);
 		return;
 	}
@@ -1500,10 +1512,14 @@ ip_vs_conn_new(const struct ip_vs_conn_param *p, int dest_af,
 			return NULL;
 	} while (!atomic_try_cmpxchg(&ipvs->conn_count, &count, count + 1));
 
-	cp = kmem_cache_alloc(ip_vs_conn_cachep, GFP_ATOMIC);
+	if (ip_vs_conn_pool_size)
+		cp = ip_vs_pool_get();
+	else
+		cp = kmem_cache_alloc(ip_vs_conn_cachep, GFP_ATOMIC);
 	if (cp == NULL) {
 		atomic_dec(&ipvs->conn_count);
-		IP_VS_ERR_RL("%s(): no memory\n", __func__);
+		if (!ip_vs_conn_pool_size)
+			IP_VS_ERR_RL("%s(): no memory\n", __func__);
 		return NULL;
 	}
 
@@ -1584,7 +1600,7 @@ ip_vs_conn_new(const struct ip_vs_conn_param *p, int dest_af,
 	if (ip_vs_fnat(cp)) {
 		if (!ip_vs_fnat_bind(cp, p->fnat_skb)) {
 			ip_vs_unbind_dest(cp);
-			kmem_cache_free(ip_vs_conn_cachep, cp);
+			ip_vs_conn_free(cp, false);
 			atomic_dec(&ipvs->conn_count);
 			return NULL;
 		}
@@ -2225,6 +2241,11 @@ int __init ip_vs_conn_init(void)
 	ip_vs_conn_cachep = KMEM_CACHE(ip_vs_conn, SLAB_HWCACHE_ALIGN);
 	if (!ip_vs_conn_cachep)
 		return -ENOMEM;
+	if (ip_vs_conn_pool_size && ip_vs_pool_init(ip_vs_conn_cachep)) {
+		pr_err("Could not preallocate %u connections\n", ip_vs_conn_pool_size);
+		kmem_cache_destroy(ip_vs_conn_cachep);
+		return -ENOMEM;
+	}
 
 	pr_info("Connection hash table configured (size=%d, memory=%zdKbytes)\n",
 		ip_vs_conn_tab_size, tab_array_size / 1024);
@@ -2238,6 +2259,8 @@ void ip_vs_conn_cleanup(void)
 {
 	/* Wait all ip_vs_conn_rcu_free() callbacks to complete */
 	rcu_barrier();
+	if (ip_vs_conn_pool_size)
+		ip_vs_pool_destroy(ip_vs_conn_cachep);
 	/* Release the empty cache */
 	kmem_cache_destroy(ip_vs_conn_cachep);
 }
